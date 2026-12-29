@@ -1,8 +1,9 @@
 //! USB CDC NCM 1.0, §§3.2–3.3 and 6.2.1. Only the 16-bit, no-CRC format
 //! negotiated by the host is accepted. All integers on the wire are LE.
 use anyhow::{Result, ensure};
-use usb_direct_transfer::{DISCOVERY_PORT, SESSION_PORT};
 
+// Must match PORT in scripts/usb-text.py.
+const TEXT_PORT: u16 = 48393;
 pub const MAX_FRAME: usize = 1514;
 
 pub struct Format {
@@ -217,13 +218,12 @@ pub fn permitted(frame: &[u8]) -> bool {
     let port = |i| u16::from_be_bytes([body[i], body[i + 1]]);
     match frame[20] {
         58 => size >= 8 && matches!(body[0], 128 | 129),
-        17 => size >= 8 && port(2) == DISCOVERY_PORT,
-        // Only open a connection to the app's listener. Replies travel
+        // Only open a connection to the Mac's netcat listener. Replies travel
         // from that port to the initiating machine's ephemeral port.
         6 => {
             !multicast
                 && size >= 20
-                && (port(2) == SESSION_PORT || (port(0) == SESSION_PORT && body[13] & 0x12 != 0x02))
+                && (port(2) == TEXT_PORT || (port(0) == TEXT_PORT && body[13] & 0x12 != 0x02))
         }
         _ => false,
     }
@@ -344,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_scoped_discovery_and_address_resolution() {
+    fn allows_neighbor_discovery_and_ping_but_blocks_udp() {
         let mut packet = [0u8; 78];
         packet[12..14].copy_from_slice(&[0x86, 0xdd]);
         packet[14] = 0x60;
@@ -358,11 +358,10 @@ mod tests {
         packet[21] = 1;
         assert!(!permitted(&packet));
         packet[22..24].copy_from_slice(&[0xfe, 0x80]);
-        packet[38..40].copy_from_slice(&[0xff, 0x12]);
+        packet[54] = 128;
+        assert!(permitted(&packet));
         packet[20] = 17;
         packet[56..58].copy_from_slice(&48394u16.to_be_bytes());
-        assert!(permitted(&packet));
-        packet[39] = 0x15;
         assert!(!permitted(&packet));
     }
 }

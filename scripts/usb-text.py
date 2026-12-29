@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """One small non-sensitive text file over a temporary Apple USB link.
 
-Run this on Linux. Paste only the printed Mac block into macOS Terminal.
-For personal files use usb-transfer, which pairs and encrypts the connection.
+Run this on Ubuntu. Paste the printed commands into macOS Terminal.
+Use only with a trusted Mac. The transfer is unencrypted.
 """
 
 import argparse
@@ -21,7 +21,7 @@ import time
 
 LIMIT = 8 * 1024 * 1024
 PORT = 48393
-START = "Connect the Mac and run sudo ./target/release/usb-ncm in a separate Ubuntu terminal."
+START = "Connect the Mac and run ./scripts/usb-link.sh in a separate Ubuntu terminal."
 
 
 def usb_identity(name):
@@ -99,7 +99,7 @@ class Cable:
         raise TimeoutError("No Mac listener. Stop any old Mac command with Ctrl+C and try again.")
 
 
-def mac_block(peer, source=None, digest=None):
+def mac_block(peer, source=None, digest=None, *, return_copy=True):
     # Use the scope printed by macOS for this specific peer. It can change on reconnect.
     address = """addr=$(ifconfig | awk '$1=="inet6" && index($2,"%s%%")==1 {print $2; exit}')""" % peer
     send = ('{ wc -c < "$f" && shasum -a 256 < "$f" && cat "$f"; }'
@@ -117,13 +117,15 @@ else
   echo "No file chosen or USB address unavailable."
 fi'''
     filename = source.name if source.name.isprintable() and len(source.name.encode()) <= 240 else "note.txt"
+    verified = 'echo "Verified on Mac."'
+    if return_copy:
+        verified = f'echo "Verified on Mac. Sending it back."\n    {send}'
     return address + f'''
 if [ -n "$addr" ] && d=$(mktemp -d "$HOME/Downloads/USB-XXXXXX"); then
   f="$d"/{shlex.quote(filename)}
   echo "Receiving into $f"
   if nc -6 -d -l "$addr" {PORT} > "$f" && [ "$(shasum -a 256 < "$f" | cut -d' ' -f1)" = {digest} ]; then
-    echo "Verified on Mac. Sending it back."
-    {send}
+    {verified}
     open -R "$f"
   else
     echo "Transfer failed or checksum mismatch. The Mac copy may be incomplete."
@@ -173,6 +175,8 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     receive = modes.add_parser("receive", help="choose a file on the Mac to send to Ubuntu")
     receive.add_argument("--to", type=Path, default=Path.home() / "Downloads")
+    send = modes.add_parser("send", help="send an Ubuntu text file to the Mac")
+    send.add_argument("file", type=Path)
     loop = modes.add_parser("roundtrip", help="send an Ubuntu file to the Mac and get it back")
     loop.add_argument("file", type=Path)
     args = parser.parse_args()
@@ -190,12 +194,12 @@ def main():
         folder, stem = source.parent, source.stem + "-returned"
         if not stem.isprintable() or len(stem.encode()) > 240:
             stem = "note-returned"
-    if not folder.is_dir() or not os.access(folder, os.W_OK):
+    if args.mode != "send" and (not folder.is_dir() or not os.access(folder, os.W_OK)):
         raise ValueError("Choose an existing, writable destination folder.")
     cable = Cable(args.interface)
     print("Plain TCP over USB. Use only non-sensitive text with a trusted Mac.")
     print("Paste this block into Mac Terminal:\n")
-    print(mac_block(cable.mac, source, digest), flush=True)
+    print(mac_block(cable.mac, source, digest, return_copy=args.mode == "roundtrip"), flush=True)
     if args.preview:
         return
     if source is None:
@@ -209,6 +213,9 @@ def main():
             sock.shutdown(socket.SHUT_WR)
             if sock.recv(1):
                 raise ValueError("Unexpected data from the Mac.")
+        if args.mode == "send":
+            print(f'Sent {len(original)} bytes. Check Mac Terminal for "Verified on Mac."')
+            return
         print("Sent. Waiting for the Mac to verify and return the file.", flush=True)
     with cable.connect(300 if source is None else 30) as sock, sock.makefile("rb") as stream:
         data = read_mac(stream)

@@ -8,8 +8,8 @@ use std::{
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
 };
-use usb_direct_transfer::MAC_USB_PRODUCT_IDS;
 
+const MAC_USB_PRODUCT_IDS: [&str; 3] = ["1902", "1903", "1905"];
 const USB: u32 = b'U' as u32;
 
 // linux/usbdevice_fs.h. Each buffer is borrowed until the synchronous ioctl
@@ -79,7 +79,7 @@ impl Mac {
                 let driver = path.join(format!("{port}:1.{n}/driver"));
                 ensure!(
                     !driver.is_symlink(),
-                    "USB interface {n} on {port} already has a driver. Run usb-transfer doctor."
+                    "USB interface {n} on {port} is already in use. Check for a running usb-ncm helper or a kernel driver."
                 );
             }
             let descriptors = fs::read(path.join("descriptors"))?;
