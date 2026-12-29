@@ -7,10 +7,15 @@ use std::{
     io::{self, Read},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
 const MAC_USB_PRODUCT_IDS: [&str; 3] = ["1902", "1903", "1905"];
 const USB: u32 = b'U' as u32;
+
+pub fn removed(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ESHUTDOWN))
+}
 
 // linux/usbdevice_fs.h. Each buffer is borrowed until the synchronous ioctl
 // returns, including on timeout or unplug.
@@ -130,6 +135,7 @@ impl Mac {
         Ok(Usb {
             file,
             control: self.control,
+            active: AtomicBool::new(false),
         })
     }
 }
@@ -187,6 +193,8 @@ fn verify(mut data: &[u8], control: u8) -> Result<(u8, usize, u8)> {
 pub struct Usb {
     file: File,
     control: u8,
+    // Only undo a data interface setting we actually activated on a live handle.
+    active: AtomicBool,
 }
 
 impl Usb {
@@ -207,7 +215,14 @@ impl Usb {
             timeout: 1500,
             data: data.as_mut_ptr(),
         };
-        ioctl(&self.file, libc::_IOWR::<Control>(USB, 0), &mut ctl)
+        self.track(ioctl(&self.file, libc::_IOWR::<Control>(USB, 0), &mut ctl))
+    }
+
+    fn track(&self, result: io::Result<usize>) -> io::Result<usize> {
+        if result.as_ref().is_err_and(removed) {
+            self.active.store(false, Relaxed);
+        }
+        result
     }
 
     pub fn address(&self, mac: &Mac) -> Result<String> {
@@ -242,14 +257,15 @@ impl Usb {
         ioctl(&self.file, libc::_IOR::<[u32; 2]>(USB, 4), &mut fields)
     }
 
-    pub fn configure(&self, mac: &Mac) -> Result<Format> {
+    pub fn configure(&mut self, mac: &Mac) -> Result<Format> {
         let index = u16::from(self.control);
         self.alternate(0).context("Selecting idle NCM interface")?;
         let mut params = [0; 28];
         let n = self
             .request(0xa1, 0x80, 0, index, &mut params)
             .context("GET_NTB_PARAMETERS")?;
-        let format = Format::parse(&params[..n])?;
+        ensure!(n == params.len(), "Incomplete NCM parameters");
+        let format = Format::parse(&params)?;
         if mac.caps & 0x10 != 0 {
             self.request(0x21, 0x8a, 0, index, &mut [])
                 .context("SET_CRC_MODE")?;
@@ -259,9 +275,12 @@ impl Usb {
                 .context("SET_NTB_FORMAT")?;
         }
         let mut size = (format.rx_size as u32).to_le_bytes();
-        self.request(0x21, 0x86, 0, index, &mut size)
+        let written = self
+            .request(0x21, 0x86, 0, index, &mut size)
             .context("SET_NTB_INPUT_SIZE")?;
+        ensure!(written == size.len(), "Incomplete NCM input size request");
         self.alternate(1).context("Activating NCM data interface")?;
+        *self.active.get_mut() = true;
         if mac.caps & 1 != 0 {
             // Directed, broadcast and multicast for IPv6 discovery.
             self.request(0x21, 0x43, 0x0e, index, &mut [])
@@ -271,6 +290,9 @@ impl Usb {
     }
 
     pub fn bulk(&self, receive: bool, data: &mut [u8]) -> io::Result<usize> {
+        if !self.active.load(Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
         let ep = u32::from(self.control / 2 + 1) | if receive { 0x80 } else { 0 };
         let mut transfer = Bulk {
             ep,
@@ -278,13 +300,19 @@ impl Usb {
             timeout: if receive { 300 } else { 2000 },
             data: data.as_mut_ptr(),
         };
-        ioctl(&self.file, libc::_IOWR::<Bulk>(USB, 2), &mut transfer)
+        self.track(ioctl(
+            &self.file,
+            libc::_IOWR::<Bulk>(USB, 2),
+            &mut transfer,
+        ))
     }
 }
 
 impl Drop for Usb {
     fn drop(&mut self) {
-        let _ = self.alternate(0);
+        if *self.active.get_mut() {
+            let _ = self.alternate(0);
+        }
         // Closing the usbfs handle releases both claims, even on unplug.
     }
 }
@@ -292,6 +320,27 @@ impl Drop for Usb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_the_device_invalidates_both_directions_for_the_rest_of_the_run() {
+        for code in [libc::ENODEV, libc::ESHUTDOWN] {
+            // A non-USB file would return ENOTTY if bulk attempted another ioctl.
+            let usb = Usb {
+                file: File::open("/dev/null").unwrap(),
+                control: 0,
+                active: AtomicBool::new(true),
+            };
+            let _ = usb.track(Err(io::ErrorKind::TimedOut.into()));
+            assert!(usb.active.load(Relaxed));
+            let _ = usb.track(Err(io::Error::from_raw_os_error(code)));
+            let _ = usb.track(Ok(64)); // a late completion cannot restore the old session
+            assert!(!usb.active.load(Relaxed));
+            for receive in [false, true] {
+                let error = usb.bulk(receive, &mut [0; 64]).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::ENODEV));
+            }
+        }
+    }
 
     #[test]
     fn require_a_matching_union_and_both_bulk_endpoints() {

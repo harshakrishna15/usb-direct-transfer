@@ -13,7 +13,7 @@ use std::{
 
 #[path = "usb.rs"]
 mod usb;
-use usb::{Mac, Usb};
+use usb::Mac;
 
 #[derive(Parser)]
 #[command(about = "Run a temporary Apple USB networking adapter on Linux")]
@@ -93,10 +93,11 @@ fn drop_privileges() -> io::Result<()> {
 
 fn transmit(
     mut tap: &File,
-    usb: &Usb,
+    mut write_usb: impl FnMut(&mut [u8]) -> io::Result<usize>,
     format: &Format,
     packet: usize,
     sent: &AtomicU64,
+    stopping: &AtomicBool,
 ) -> Result<()> {
     let mut buf = vec![0; format.tx_size];
     let mut sequence = 0u16;
@@ -105,27 +106,29 @@ fn transmit(
         events: libc::POLLIN,
         revents: 0,
     };
-    while !STOP.load(Relaxed) {
+    while !stopping.load(Relaxed) {
         // SAFETY: poll references a single initialized descriptor.
         let n = unsafe { libc::poll(&mut poll, 1, 200) };
         if n == 0 || (n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted) {
             continue;
         }
         check_call(n)?;
+        if stopping.load(Relaxed) {
+            break;
+        }
         ensure!(poll.revents & libc::POLLIN != 0, "TAP adapter closed");
         let size = format.encode(&mut buf, sequence, packet, |frame| match tap.read(frame) {
-            Ok(n) if ntb::permitted(&frame[..n]) => Ok(n),
+            Ok(n) if ntb::permitted(&frame[..n], ntb::Direction::ToMac) => Ok(n),
             Ok(_) => Ok(0),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
             Err(e) => Err(e),
         })?;
-        if size == 0 {
+        if size == 0 || stopping.load(Relaxed) {
             continue;
         }
-        ensure!(
-            usb.bulk(false, &mut buf[..size]).context("USB transmit")? == size,
-            "Short NCM write"
-        );
+        // Never retry a short block. It can include more than one frame.
+        let written = write_usb(&mut buf[..size]).context("USB transmit")?;
+        ensure!(written == size, "Short NCM write");
         sent.fetch_add(size as u64, Relaxed);
         sequence = sequence.wrapping_add(1);
     }
@@ -134,18 +137,19 @@ fn transmit(
 
 fn receive(
     mut tap: &File,
-    usb: &Usb,
+    mut read_usb: impl FnMut(&mut [u8]) -> io::Result<usize>,
     format: &Format,
     sent: &AtomicU64,
     seconds: Option<u64>,
-) -> Result<()> {
+    stopping: &AtomicBool,
+) -> Result<(u64, u64)> {
     let mut buf = vec![0; format.rx_size];
     let mut received = 0u64;
     let mut delivered = 0u64;
     let start = Instant::now();
     let mut last = start;
-    while !STOP.load(Relaxed) && seconds.is_none_or(|s| start.elapsed().as_secs() < s) {
-        let n = match usb.bulk(true, &mut buf) {
+    while !stopping.load(Relaxed) && seconds.is_none_or(|s| start.elapsed().as_secs() < s) {
+        let n = match read_usb(&mut buf) {
             Ok(n) => n,
             Err(e)
                 if matches!(
@@ -155,16 +159,13 @@ fn receive(
             {
                 0
             }
-            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
-                println!("Mac disconnected.");
-                break;
-            }
             Err(e) => return Err(e).context("USB receive"),
         };
         if n > 0 {
             received += n as u64;
-            ntb::decode(&buf[..n], |frame| {
-                if ntb::permitted(frame) {
+            let block = buf.get(..n).context("Invalid USB receive count")?;
+            ntb::decode(block, |frame| {
+                if !stopping.load(Relaxed) && ntb::permitted(frame, ntb::Direction::FromMac) {
                     match tap.write(frame) {
                         Ok(written) => {
                             ensure!(written == frame.len(), "Short TAP write");
@@ -178,31 +179,70 @@ fn receive(
             })?;
         }
         if last.elapsed() >= Duration::from_secs(10) {
-            println!(
+            writeln!(
+                io::stdout(),
                 "USB bytes sent {}, received {received}, delivered {delivered} local frames",
                 sent.load(Relaxed)
-            );
+            )?;
             last = Instant::now();
         }
     }
-    println!(
-        "USB totals: {} bytes sent, {received} received, {delivered} local frames delivered",
-        sent.load(Relaxed)
-    );
-    Ok(())
+    Ok((received, delivered))
+}
+
+// Either endpoint can report removal first. Always stop the other loop before
+// joining, even if a worker unwinds. Poll and both USB calls have finite waits.
+struct StopOnExit<'a>(&'a AtomicBool);
+
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+fn forward(
+    stopping: &AtomicBool,
+    transmit: impl FnOnce() -> Result<()> + Send,
+    receive: impl FnOnce() -> Result<(u64, u64)>,
+) -> Result<Option<(u64, u64)>> {
+    fn until_removed<T>(result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Err(e) if e.downcast_ref::<io::Error>().is_some_and(usb::removed) => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    thread::scope(|scope| {
+        let sender = thread::Builder::new()
+            .name("usb-tx".into())
+            .spawn_scoped(scope, || {
+                let _stop = StopOnExit(stopping);
+                transmit()
+            })?;
+        let rx = {
+            let _stop = StopOnExit(stopping);
+            receive()
+        };
+        let tx = sender
+            .join()
+            .map_err(|_| anyhow::anyhow!("USB transmit worker failed"))?;
+        // Do not hide an independent I/O error behind a simultaneous unplug.
+        Ok(until_removed(tx)?.and(until_removed(rx)?))
+    })
 }
 
 pub fn run() -> Result<()> {
     let args = Args::parse();
     let mac = Mac::detect(if args.second { 2 } else { 0 })?;
-    println!(
+    writeln!(
+        io::stdout(),
         "Apple 05ac:{} on {} at {} Mbit/s, NCM interfaces {} and {}",
         mac.product,
         mac.port,
         mac.speed,
         mac.control,
         mac.control + 1
-    );
+    )?;
     if args.check {
         return Ok(());
     }
@@ -213,28 +253,221 @@ pub fn run() -> Result<()> {
             "Use sudo to open the USB device and create the temporary TAP adapter."
         );
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::signal(sig, stop as *const () as libc::sighandler_t);
+            if libc::signal(sig, stop as *const () as libc::sighandler_t) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error()).context("Registering USB stop handler");
+            }
         }
     }
-    let usb = mac.open()?;
+    let mut usb = mac.open()?;
     let address = usb.address(&mac)?;
+    if STOP.load(Relaxed) {
+        return Ok(());
+    }
     let (tap, name) = adapter(&mac, &address)?;
     drop_privileges().context("Dropping administrator privileges")?;
+    if STOP.load(Relaxed) {
+        return Ok(());
+    }
     let format = usb.configure(&mac)?;
-    println!(
+    writeln!(
+        io::stdout(),
         "{name} active. USB NCM RX {} TX {} bytes. Stop with Ctrl+C or unplug the cable.",
-        format.rx_size, format.tx_size
-    );
+        format.rx_size,
+        format.tx_size
+    )?;
     let sent = AtomicU64::new(0);
-    thread::scope(|scope| {
-        let sender = scope.spawn(|| {
-            let result = transmit(&tap, &usb, &format, mac.packet, &sent);
-            STOP.store(true, Relaxed);
-            result
-        });
-        let result = receive(&tap, &usb, &format, &sent, args.seconds);
-        STOP.store(true, Relaxed);
-        sender.join().expect("USB sender stopped")?;
-        result
-    })
+    let outcome = forward(
+        &STOP,
+        || {
+            transmit(
+                &tap,
+                |data| usb.bulk(false, data),
+                &format,
+                mac.packet,
+                &sent,
+                &STOP,
+            )
+        },
+        || {
+            receive(
+                &tap,
+                |data| usb.bulk(true, data),
+                &format,
+                &sent,
+                args.seconds,
+                &STOP,
+            )
+        },
+    );
+    // Drop the nonpersistent TAP and the claimed USB interfaces before reporting.
+    drop(tap);
+    drop(usb);
+    match outcome? {
+        None => writeln!(
+            io::stdout(),
+            "Mac disconnected. USB link closed. Reconnect and start a new transfer."
+        ),
+        Some((received, delivered)) => writeln!(
+            io::stdout(),
+            "USB link closed. {} bytes sent, {received} received, {delivered} local frames delivered",
+            sent.load(Relaxed)
+        ),
+    }?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+    // A datagram pair preserves TAP's one-frame-per-read semantics without root,
+    // a real adapter or a Mac. The USB closures inject errors on either endpoint.
+    fn fixture() -> (File, UnixDatagram, Format) {
+        let (tap, peer) = UnixDatagram::pair().unwrap();
+        tap.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let params = [
+            28, 0, 1, 0, 0, 64, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 64, 0, 0, 4, 0, 0, 0, 4, 0, 1, 0,
+        ];
+        (
+            File::from(OwnedFd::from(tap)),
+            peer,
+            Format::parse(&params).unwrap(),
+        )
+    }
+
+    fn echo() -> [u8; 62] {
+        let mut frame = [0; 62];
+        frame[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
+        frame[19] = 8;
+        frame[20] = 58;
+        frame[22..24].copy_from_slice(&[0xfe, 0x80]);
+        frame[38..40].copy_from_slice(&[0xfe, 0x80]);
+        frame[54] = 128;
+        frame
+    }
+
+    #[test]
+    fn removal_during_upload_stops_idle_reader_without_resending() {
+        for error in [libc::ENODEV, libc::ESHUTDOWN, libc::EIO, 0] {
+            let (tap, peer, format) = fixture();
+            let stop = AtomicBool::new(false);
+            let sent = AtomicU64::new(0);
+            let calls = AtomicU64::new(0);
+            peer.send(&echo()).unwrap();
+            let write = |data: &mut [u8]| {
+                calls.fetch_add(1, Relaxed);
+                if error == 0 {
+                    Ok(data.len() - 1)
+                } else {
+                    Err(io::Error::from_raw_os_error(error))
+                }
+            };
+            let idle = |_: &mut [u8]| {
+                thread::sleep(Duration::from_millis(2));
+                Err(io::ErrorKind::TimedOut.into())
+            };
+            let outcome = forward(
+                &stop,
+                || transmit(&tap, write, &format, 512, &sent, &stop),
+                || receive(&tap, idle, &format, &sent, Some(3), &stop),
+            );
+            if matches!(error, libc::ENODEV | libc::ESHUTDOWN) {
+                assert_eq!(outcome.unwrap(), None);
+            } else {
+                assert!(outcome.is_err());
+            }
+            assert!(stop.load(Relaxed));
+            assert_eq!(sent.load(Relaxed), 0);
+            assert_eq!(calls.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn removal_or_truncation_during_download_never_delivers_a_partial_frame() {
+        for error in [libc::ENODEV, libc::ESHUTDOWN, 0] {
+            let (tap, peer, format) = fixture();
+            let stop = AtomicBool::new(false);
+            let sent = AtomicU64::new(0);
+            let mut step = 0;
+            let read = |data: &mut [u8]| {
+                step += 1;
+                match step {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => Err(io::ErrorKind::TimedOut.into()),
+                    3 => format.encode(data, 1, 512, |out| {
+                        out[..62].copy_from_slice(&echo());
+                        Ok(62)
+                    }),
+                    4 if error == 0 => Ok(18), // last packet cut off mid-table
+                    4 => Err(io::Error::from_raw_os_error(error)),
+                    _ => panic!("continued reading after failure"),
+                }
+            };
+            let outcome = forward(
+                &stop,
+                || {
+                    transmit(
+                        &tap,
+                        |_| panic!("unexpected upload"),
+                        &format,
+                        512,
+                        &sent,
+                        &stop,
+                    )
+                },
+                || receive(&tap, read, &format, &sent, Some(3), &stop),
+            );
+            if error == 0 {
+                assert!(outcome.is_err());
+            } else {
+                assert_eq!(outcome.unwrap(), None);
+            }
+            assert!(stop.load(Relaxed));
+            assert_eq!(step, 4);
+            let mut frame = [0; 62];
+            assert_eq!(peer.recv(&mut frame).unwrap(), 62);
+            assert_eq!(frame, echo());
+            assert_eq!(
+                peer.recv(&mut frame).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn stop_while_a_read_is_pending_discards_late_data() {
+        let (tap, peer, format) = fixture();
+        let stop = AtomicBool::new(false);
+        let sent = AtomicU64::new(0);
+        let read = |data: &mut [u8]| {
+            stop.store(true, Relaxed);
+            format.encode(data, 1, 512, |out| {
+                out[..62].copy_from_slice(&echo());
+                Ok(62)
+            })
+        };
+        let (_, delivered) = receive(&tap, read, &format, &sent, None, &stop).unwrap();
+        assert_eq!(delivered, 0);
+        assert_eq!(
+            peer.recv(&mut [0; 62]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn unplug_cannot_mask_a_simultaneous_io_failure() {
+        let stop = AtomicBool::new(false);
+        let error = forward(
+            &stop,
+            || Err(io::Error::from_raw_os_error(libc::ENODEV).into()),
+            || Err(io::Error::from_raw_os_error(libc::EIO).into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EIO)
+        );
+    }
 }

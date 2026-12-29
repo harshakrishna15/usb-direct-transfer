@@ -185,9 +185,15 @@ pub fn decode(block: &[u8], mut deliver: impl FnMut(&[u8]) -> Result<()>) -> Res
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub enum Direction {
+    ToMac,
+    FromMac,
+}
+
 // Keep the temporary adapter link-local. Do not forward router advertisements,
 // external traffic or unrelated services between the machines.
-pub fn permitted(frame: &[u8]) -> bool {
+pub fn permitted(frame: &[u8], direction: Direction) -> bool {
     if !(55..=MAX_FRAME).contains(&frame.len())
         || frame[12..14] != [0x86, 0xdd]
         || frame[14] >> 4 != 6
@@ -220,10 +226,17 @@ pub fn permitted(frame: &[u8]) -> bool {
         58 => size >= 8 && matches!(body[0], 128 | 129),
         // Only open a connection to the Mac's netcat listener. Replies travel
         // from that port to the initiating machine's ephemeral port.
-        6 => {
-            !multicast
-                && size >= 20
-                && (port(2) == TEXT_PORT || (port(0) == TEXT_PORT && body[13] & 0x12 != 0x02))
+        6 if !multicast && size >= 20 => {
+            let header_len = (body[12] >> 4) as usize * 4;
+            if !(20..=size).contains(&header_len) {
+                return false;
+            }
+            match direction {
+                Direction::ToMac => port(2) == TEXT_PORT && port(0) >= 1024,
+                Direction::FromMac => {
+                    port(0) == TEXT_PORT && port(2) >= 1024 && body[13] & 0x12 != 0x02
+                }
+            }
         }
         _ => false,
     }
@@ -232,6 +245,7 @@ pub fn permitted(frame: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Direction::{FromMac, ToMac};
 
     fn params() -> [u8; 28] {
         [
@@ -325,22 +339,29 @@ mod tests {
         packet[22..24].copy_from_slice(&[0xfe, 0x80]);
         packet[38..40].copy_from_slice(&[0xfe, 0x80]);
         packet[54] = 128;
-        assert!(permitted(&packet));
+        assert!(permitted(&packet, FromMac));
         packet[54] = 134;
-        assert!(!permitted(&packet));
+        assert!(!permitted(&packet, FromMac));
         packet[20] = 6;
+        packet[66] = 0x50;
+        packet[54..56].copy_from_slice(&49123u16.to_be_bytes());
         packet[56..58].copy_from_slice(&22u16.to_be_bytes());
-        assert!(!permitted(&packet));
+        assert!(!permitted(&packet, ToMac));
         packet[56..58].copy_from_slice(&48393u16.to_be_bytes());
         packet[67] = 2;
-        assert!(permitted(&packet));
+        assert!(permitted(&packet, ToMac));
+        assert!(!permitted(&packet, FromMac));
         packet[54..56].copy_from_slice(&48393u16.to_be_bytes());
         packet[56..58].copy_from_slice(&49123u16.to_be_bytes());
-        assert!(!permitted(&packet));
+        assert!(!permitted(&packet, FromMac));
         packet[67] = 0x12;
-        assert!(permitted(&packet));
+        assert!(permitted(&packet, FromMac));
+        assert!(!permitted(&packet, ToMac));
+        packet[66] = 0x60;
+        assert!(!permitted(&packet, FromMac));
+        packet[66] = 0x50;
         packet[22] = 0x20;
-        assert!(!permitted(&packet));
+        assert!(!permitted(&packet, FromMac));
     }
 
     #[test]
@@ -354,14 +375,15 @@ mod tests {
         packet[38..40].copy_from_slice(&[0xff, 0x02]);
         packet[54] = 135;
         packet[62..64].copy_from_slice(&[0xfe, 0x80]);
-        assert!(permitted(&packet));
+        assert!(permitted(&packet, FromMac));
+        assert!(permitted(&packet, ToMac));
         packet[21] = 1;
-        assert!(!permitted(&packet));
+        assert!(!permitted(&packet, ToMac));
         packet[22..24].copy_from_slice(&[0xfe, 0x80]);
         packet[54] = 128;
-        assert!(permitted(&packet));
+        assert!(permitted(&packet, ToMac));
         packet[20] = 17;
         packet[56..58].copy_from_slice(&48394u16.to_be_bytes());
-        assert!(!permitted(&packet));
+        assert!(!permitted(&packet, FromMac));
     }
 }
