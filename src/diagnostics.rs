@@ -36,6 +36,7 @@ pub struct ConnectionReport {
     pub interfaces: Vec<Interface>,
     /// One supported Mac is visible over USB, even if its adapter is not up yet.
     pub detected_usb: Option<Transport>,
+    usb_attachment: Option<String>,
     pub details: Vec<String>,
     pub activity: Vec<String>,
     observations: BTreeMap<String, String>,
@@ -48,6 +49,18 @@ impl ConnectionReport {
             .iter()
             .filter(|adapter| adapter.ready)
             .min_by_key(|adapter| adapter.transport != Transport::Thunderbolt)
+    }
+
+    /// A local change detector only. Never used as proof of a peer's identity.
+    pub fn attachment(&self) -> Option<String> {
+        if let Some(link) = self.preferred()
+            && link.transport == Transport::Thunderbolt
+        {
+            return Some(format!("thunderbolt/{}", link.name));
+        }
+        self.usb_attachment
+            .clone()
+            .or_else(|| self.preferred().map(|link| format!("usb/{}", link.name)))
     }
 
     pub fn text(&self) -> String {
@@ -165,6 +178,7 @@ fn network_report(result: anyhow::Result<(Vec<Interface>, Vec<String>)>) -> Conn
         next_steps: Vec::new(),
         interfaces: Vec::new(),
         detected_usb: None,
+        usb_attachment: None,
         details: Vec::new(),
         activity: Vec::new(),
         observations: BTreeMap::new(),
@@ -234,7 +248,7 @@ fn network_report(result: anyhow::Result<(Vec<Interface>, Vec<String>)>) -> Conn
             ));
             if ready {
                 report.summary = "Cable interface ready for pairing.".into();
-                report.next_steps.push("Open the app on both computers, choose Pair, and compare the pairing codes. Readiness does not confirm peer reachability.".into());
+                report.next_steps.push("A ready cable does not confirm peer reachability. Open the app on both computers. Remembered computers reconnect automatically. For a new pairing, choose Pair and compare the codes.".into());
             } else if up {
                 report.summary = "Cable connected; an IP address is needed.".into();
                 report.next_steps.push("Configure addresses on the cable adapters on both computers, for example 192.168.77.1/24 and 192.168.77.2/24, with no gateway. Then enter the other computer's cable address.".into());
@@ -640,6 +654,7 @@ mod linux {
         let macs: Vec<_> = devices.iter().filter(|device| device.is_mac()).collect();
         if let [mac] = macs.as_slice() {
             report.detected_usb = Some(Transport::usb(&mac.speed));
+            report.usb_attachment = Some(format!("usb/{}:{}", mac.port, mac.number));
         }
         let transport = !macs.is_empty() || !peers.is_empty() || !report.interfaces.is_empty();
         let hardware = if !macs.is_empty() {
@@ -882,6 +897,7 @@ mod linux {
             assert!(report.next_steps[0].contains("05ac:1902"));
             assert!(report.next_steps[0].contains("usb-ncm"));
             assert_eq!(report.detected_usb, Some(Transport::Usb2));
+            assert_eq!(report.attachment().as_deref(), Some("usb/3-7:18"));
             assert!(report.summary.contains("Pair"));
         }
 
@@ -910,6 +926,8 @@ mod linux {
                     .all(|check| check.state == CheckState::Ready)
             );
             assert!(report.checks[1].detail.contains("usb-ncm"));
+            // Starting or stopping the helper must not look like a new plug.
+            assert_eq!(report.attachment().as_deref(), Some("usb/3-7:18"));
             assert!(!report.text().contains("cdc_ncm"));
             assert!(!report.text().contains("backport"));
         }

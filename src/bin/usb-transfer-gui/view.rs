@@ -1,6 +1,6 @@
 use super::{
-    Desktop, Page, Pairing, Progress, RATE_STALE_AFTER, TransferResult, display_name, nonempty,
-    size,
+    Desktop, OTHER_COMPUTER, Page, Pairing, Progress, RATE_STALE_AFTER, TransferResult,
+    display_name, nonempty, size,
 };
 use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, TextStyle, Ui, vec2,
@@ -18,6 +18,7 @@ pub(super) enum Detail {
     SavedTransfers,
     Connection,
     ManualPairing,
+    Remembered,
     TransferResult,
 }
 
@@ -27,6 +28,7 @@ impl Detail {
             Self::SavedTransfers => "Saved transfers",
             Self::Connection => "Connection diagnostics",
             Self::ManualPairing => "Manual pairing",
+            Self::Remembered => "Remembered computer",
             Self::TransferResult => "Renamed and skipped items",
         }
     }
@@ -42,8 +44,7 @@ pub(super) enum DiagnosticsTab {
 impl Page {
     fn label(self) -> &'static str {
         match self {
-            Self::Receive => "Receive",
-            Self::Send => "Send",
+            Self::Transfers => "Transfers",
             Self::Settings => "Settings",
         }
     }
@@ -137,8 +138,7 @@ impl Desktop {
             .show(ctx, |ui| {
                 column(ui, |ui| {
                     ui.horizontal(|ui| {
-                        self.nav_button(ui, Page::Send);
-                        self.nav_button(ui, Page::Receive);
+                        self.nav_button(ui, Page::Transfers);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             self.nav_button(ui, Page::Settings);
                         });
@@ -187,13 +187,18 @@ impl Desktop {
                             return;
                         }
                         self.error_ui(ui);
-                        if self.incoming.is_none() || self.page != Page::Receive || self.sending {
+                        if self.incoming.is_none() || self.page != Page::Transfers || self.sending {
                             self.transfer_ui(ui);
                         }
                         match self.page {
-                            Page::Receive if self.incoming.is_some() => self.incoming_ui(ui, frame),
-                            Page::Receive => self.receive_ui(ui, frame, cable_ready, idle_height),
-                            Page::Send => self.send_ui(ui, idle_height),
+                            Page::Transfers if self.incoming.is_some() => {
+                                self.incoming_ui(ui, frame)
+                            }
+                            Page::Transfers if self.sending || self.receiving => {}
+                            Page::Transfers => {
+                                self.send_ui(ui, (idle_height - 50.0).max(0.0));
+                                self.save_folder_ui(ui, frame);
+                            }
                             Page::Settings => self.settings_ui(ui, frame),
                         }
                     })
@@ -203,8 +208,8 @@ impl Desktop {
     }
 
     fn nav_button(&mut self, ui: &mut Ui, page: Page) {
-        let label = if page == Page::Receive && self.incoming.is_some() {
-            "Receive (1)"
+        let label = if page == Page::Transfers && self.incoming.is_some() {
+            "Transfers (1)"
         } else {
             page.label()
         };
@@ -265,7 +270,7 @@ impl Desktop {
                 );
                 ui.add_space(centered_padding(
                     height,
-                    154.0 + caption.size().y - ui.text_style_height(&TextStyle::Body),
+                    204.0 + caption.size().y - ui.text_style_height(&TextStyle::Body),
                 ));
                 heading(ui, "Compare the pairing code");
                 ui.label(caption);
@@ -274,6 +279,17 @@ impl Desktop {
                     egui::Label::new(RichText::new(code).monospace().size(24.0)).selectable(true),
                 );
                 ui.add_space(12.0);
+                if let Some(remember) = &mut self.remember_choice {
+                    let label = if self.replacing {
+                        "Replace the previously remembered computer"
+                    } else {
+                        "Remember this computer and reconnect automatically"
+                    };
+                    ui.checkbox(remember, label);
+                } else {
+                    ui.weak("This pairing is for the current session only.");
+                }
+                ui.add_space(8.0);
                 let button_width = 122.0;
                 let row_width = 2.0 * button_width + ui.spacing().item_spacing.x;
                 ui.allocate_ui_with_layout(
@@ -340,7 +356,7 @@ impl Desktop {
             }
             Pairing::WaitingForConfirmation => ("Confirm on the other computer", Some("Cancel")),
             Pairing::Paired => {
-                title_text = format!("Paired over {active}");
+                title_text = format!("{OTHER_COMPUTER} connected via {active}");
                 (
                     title_text.as_str(),
                     (!self.sending && !self.receiving).then_some("Disconnect"),
@@ -401,20 +417,18 @@ impl Desktop {
                 .show(ui, |ui| {
                     ui.set_min_height(idle_height);
                     ui.vertical_centered(|ui| {
-                        ui.add_space(centered_padding(idle_height, 152.0));
-                        transfer_icon(ui, Page::Send);
+                        let (title, detail) = self.transfer_prompt(dragging);
+                        let caption = centered_caption(ui, &detail, ui.visuals().weak_text_color());
+                        ui.add_space(centered_padding(
+                            idle_height,
+                            152.0 + caption.size().y - ui.text_style_height(&TextStyle::Body),
+                        ));
+                        transfer_icon(ui, Page::Transfers);
                         ui.add_space(8.0);
-                        heading(
-                            ui,
-                            if dragging {
-                                "Drop to add items"
-                            } else {
-                                "Send files and folders"
-                            },
-                        );
-                        ui.weak("Drop items here, or choose them below.");
+                        heading(ui, &title);
+                        ui.label(caption);
                         ui.add_space(8.0);
-                        if primary_button(ui, "Add items…", can_choose).clicked() {
+                        if primary_button(ui, "Choose files and folders…", can_choose).clicked() {
                             self.open_picker(ui.ctx());
                         }
                         ui.add_space(24.0);
@@ -468,7 +482,7 @@ impl Desktop {
             }
             let count = self.queued.len();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let send_label = format!("Send {}", item_count(count));
+                let send_label = format!("Send to {OTHER_COMPUTER}");
                 if primary_button(ui, &send_label, ready && count > 0 && can_choose).clicked()
                     && self.send(self.queued.iter().cloned().collect())
                 {
@@ -476,9 +490,9 @@ impl Desktop {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if self.incoming.is_some() {
-                        ui.weak("Review the incoming transfer in Receive.");
+                        ui.weak("Review the incoming transfer first.");
                     } else if !paired && count > 0 {
-                        ui.weak("Choose Pair on both computers to send.");
+                        ui.weak("Waiting for the other computer.");
                     }
                 });
             });
@@ -504,80 +518,68 @@ impl Desktop {
         }
     }
 
-    fn receive_ui(
-        &mut self,
-        ui: &mut Ui,
-        frame: &eframe::Frame,
-        cable_ready: bool,
-        idle_height: f32,
-    ) {
-        if self.receiving {
-            return;
+    fn transfer_prompt(&self, dragging: bool) -> (String, String) {
+        let send = format!("Send to {OTHER_COMPUTER}");
+        if dragging {
+            return (
+                "Drop files and folders".into(),
+                "Review the selection before sending.".into(),
+            );
         }
-        let (title, detail) = match self.pairing {
+        match self.pairing {
+            Pairing::Paired => (
+                send,
+                "Drop files here or choose them below. Incoming transfers appear here too.".into(),
+            ),
             Pairing::Preparing(LinkStatus::Authorizing) => (
-                "Allow USB access",
-                "Approve usb-ncm in the Ubuntu prompt. Pairing will continue automatically.",
+                "Allow USB access".into(),
+                "Approve usb-ncm in Ubuntu’s dialog to continue.".into(),
             ),
             Pairing::Preparing(LinkStatus::Checking | LinkStatus::Starting) => (
-                "Setting up the cable",
-                "Keep the Mac awake and unlocked while the connection starts.",
+                "Setting up the cable".into(),
+                "Keep the Mac awake and unlocked.".into(),
             ),
             Pairing::Preparing(_) => (
-                "Waiting for a cable",
-                "Connect the computers directly. Pairing will start when the link is ready.",
+                "Waiting for a cable".into(),
+                "Connect the computers directly with a USB data or Thunderbolt cable.".into(),
             ),
-            Pairing::Paired => (
-                "Ready to receive",
-                "Send files from the other computer. They’ll appear here for your approval.",
+            Pairing::Searching(_) | Pairing::PortBusy if self.remembered => (
+                format!("Connecting to {OTHER_COMPUTER}"),
+                "Keep USB Direct Transfer open on both computers.".into(),
             ),
-            Pairing::PortBusy => (
-                "Waiting to pair",
-                "Pairing will continue automatically when the port is free.",
-            ),
-            Pairing::Searching(started) if started.elapsed() >= PAIRING_HINT_DELAY => (
-                "Pairing the computers",
-                "If both computers are waiting, check the firewall’s rules for this cable.",
-            ),
-            Pairing::Searching(_) => (
-                "Pairing the computers",
-                "Choose Pair on the other computer too.",
+            Pairing::Searching(_) | Pairing::PortBusy => (
+                "Pair the computers".into(),
+                "Choose Pair in the app on the other computer.".into(),
             ),
             Pairing::WaitingForConfirmation => (
-                "Pairing the computers",
-                "Confirm the matching code on the other computer.",
+                "Waiting for confirmation".into(),
+                "Confirm the matching code on the other computer.".into(),
             ),
-            _ if cable_ready => ("Pair to receive", "Choose Pair on both computers."),
+            Pairing::Disconnecting => ("Disconnecting…".into(), String::new()),
             _ if self
                 .connection
                 .as_ref()
-                .is_some_and(|r| r.detected_usb.is_some()) =>
+                .is_some_and(|r| r.attachment().is_some()) =>
             {
                 (
-                    "Pair to receive",
-                    "Choose Pair on both computers. Ubuntu may ask for permission to set up USB.",
+                    send,
+                    if self.remembered {
+                        "Choose Pair to reconnect using this cable."
+                    } else {
+                        "Choose Pair on both computers and compare the codes once."
+                    }
+                    .into(),
                 )
             }
-            _ => (
-                "Pair to receive",
-                "Connect a USB or Thunderbolt cable, then choose Pair on both computers.",
+            _ if self.remembered => (
+                send,
+                "Open the app on both computers and connect the cable.".into(),
             ),
-        };
-        let message_height = (idle_height - 48.0).max(0.0);
-        ui.vertical_centered(|ui| {
-            let caption = centered_caption(ui, detail, ui.visuals().weak_text_color());
-            ui.set_min_height(message_height);
-            ui.add_space(centered_padding(
-                message_height,
-                100.0 + caption.size().y - ui.text_style_height(&TextStyle::Body),
-            ));
-            transfer_icon(ui, Page::Receive);
-            ui.add_space(7.0);
-            heading(ui, title);
-            ui.label(caption);
-            ui.add_space(24.0);
-        });
-        self.save_folder_ui(ui, frame);
+            _ => (
+                send,
+                "Connect the cable and choose Pair on both computers the first time.".into(),
+            ),
+        }
     }
 
     fn save_folder_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
@@ -607,7 +609,7 @@ impl Desktop {
             return;
         };
         ui.add_space(8.0);
-        heading(ui, "Incoming transfer");
+        heading(ui, &format!("Incoming from {OTHER_COMPUTER}"));
         ui.weak(format!(
             "{} · {}",
             item_count(incoming.names.len()),
@@ -803,6 +805,16 @@ impl Desktop {
         if action_row(ui, "Connection diagnostics", None, true).clicked() {
             self.detail = Some(Detail::Connection);
         }
+        if self.remembered || self.storage_error.is_some() {
+            let name = if self.remembered {
+                OTHER_COMPUTER
+            } else {
+                "Unavailable"
+            };
+            if action_row(ui, "Remembered computer", Some(name), true).clicked() {
+                self.detail = Some(Detail::Remembered);
+            }
+        }
         let pairing = if self.interface_text.trim().is_empty() && self.peer_text.trim().is_empty() {
             "Automatic"
         } else {
@@ -844,6 +856,23 @@ impl Desktop {
                             Detail::ManualPairing => {
                                 detail_scroll("manual", height)
                                     .show(ui, |ui| self.manual_pairing_ui(ui));
+                            }
+                            Detail::Remembered => {
+                                if let Some(error) = &self.storage_error {
+                                    ui.colored_label(ui.visuals().error_fg_color, error);
+                                } else {
+                                    ui.label(format!("{OTHER_COMPUTER} can reconnect over USB or Thunderbolt while both apps are open."));
+                                    ui.label("Incoming files still require your approval.");
+                                }
+                                ui.add_space(12.0);
+                                if self.session.is_some() {
+                                    ui.weak("Disconnect first to forget this computer.");
+                                } else {
+                                    ui.weak("After forgetting, compare codes again to reconnect.");
+                                    if ui.button("Forget computer").clicked() {
+                                        self.forget_computer();
+                                    }
+                                }
                             }
                             Detail::SavedTransfers => self.saved_transfers_ui(ui, height),
                             Detail::TransferResult => self.transfer_result_ui(ui, height),
@@ -1335,13 +1364,8 @@ fn draw_page_icon(ui: &Ui, page: Page, rect: egui::Rect, color: Color32) {
         line(&[(-3.0, -7.0), (-3.0, -1.0)]);
         line(&[(4.0, 1.0), (4.0, 7.0)]);
     } else {
-        line(&[(-9.0, 3.0), (-9.0, 9.0), (9.0, 9.0), (9.0, 3.0)]);
-        line(&[(0.0, -8.0), (0.0, 4.0)]);
-        if page == Page::Receive {
-            line(&[(-4.0, 0.0), (0.0, 4.0), (4.0, 0.0)]);
-        } else {
-            line(&[(-4.0, -4.0), (0.0, -8.0), (4.0, -4.0)]);
-        }
+        line(&[(-9.0, -4.0), (9.0, -4.0), (5.0, -8.0)]);
+        line(&[(9.0, 4.0), (-9.0, 4.0), (-5.0, 8.0)]);
     }
 }
 

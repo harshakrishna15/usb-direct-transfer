@@ -1,9 +1,13 @@
-use crate::{network, transfer};
+use crate::{
+    network,
+    pairing::{self, Fingerprint, Identity, PairingStore},
+    transfer,
+};
 use anyhow::{Context, Result, bail, ensure};
-use rcgen::generate_simple_self_signed;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection,
     SignatureScheme, StreamOwned,
@@ -23,6 +27,7 @@ const PREVIEW_PROTOCOL: &[u8] = b"usb-direct-transfer/2";
 // Peers on version 3 can still pair through the prehashed version 2 protocol.
 const STREAM_PROTOCOL: &[u8] = b"usb-direct-transfer/4";
 const PARALLEL_RESUME_PROTOCOL: &[u8] = b"usb-direct-transfer/5";
+const DEVICE_PROTOCOL: &[u8] = b"usb-direct-transfer/6";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MIN_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +38,7 @@ const OFFER_HEARTBEAT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub enum Command {
     Confirm(bool),
+    ConfirmAndRemember,
     Send(Vec<PathBuf>),
     Approve(Option<PathBuf>),
     Disconnect,
@@ -51,6 +57,11 @@ pub enum Event {
     Status(String),
     PairingPortBusy(String),
     PairCode(String),
+    PairDevice {
+        code: String,
+        replacing: bool,
+    },
+    Remembered,
     Paired,
     AwaitingApproval(bool),
     Incoming {
@@ -137,6 +148,16 @@ pub fn start_with_notify(
     destination: PathBuf,
     notify: impl Fn() + Send + 'static,
 ) -> Session {
+    start_desktop(options, destination, None, notify)
+}
+
+/// The GUI can opt in to persistent pairing. The CLI keeps its one-session behavior.
+pub fn start_desktop(
+    options: network::Options,
+    destination: PathBuf,
+    store: Option<PairingStore>,
+    notify: impl Fn() + Send + 'static,
+) -> Session {
     let (commands, requests) = mpsc::channel();
     let (send, events) = mpsc::channel();
     let updates = Updates {
@@ -166,6 +187,7 @@ pub fn start_with_notify(
                 &requests,
                 &updates,
                 &worker_control.cancelled,
+                store.as_ref(),
             )
         })();
         if let Err(error) = result
@@ -196,9 +218,9 @@ fn emit(updates: &Updates, event: Event) {
 }
 
 #[derive(Debug)]
-struct CompareOnScreen(WebPkiSupportedAlgorithms);
+struct CableCertificate(WebPkiSupportedAlgorithms);
 
-impl ServerCertVerifier for CompareOnScreen {
+impl ServerCertVerifier for CableCertificate {
     fn verify_server_cert(
         &self,
         _: &CertificateDer<'_>,
@@ -207,8 +229,8 @@ impl ServerCertVerifier for CompareOnScreen {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        // The certificate is session-local. Both users authenticate the TLS channel
-        // by comparing its exporter before any manifests or file data are exchanged.
+        // Defer peer identity authorization until after TLS CertificateVerify.
+        // No transfer frames are accepted until both pins or both users agree.
         Ok(ServerCertVerified::assertion())
     }
 
@@ -235,6 +257,51 @@ impl ServerCertVerifier for CompareOnScreen {
     }
 }
 
+impl ClientCertVerifier for CableCertificate {
+    fn client_auth_mandatory(&self) -> bool {
+        // Older peers cannot present certificates. Version 6 enforces both
+        // certificates after negotiation and cannot use this compatibility path.
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        // As on the client, rustls verifies possession of the private key
+        // below, then authorize() checks the pin or requires a code match.
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ServerCertVerifier::verify_tls12_signature(self, message, cert, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ServerCertVerifier::verify_tls13_signature(self, message, cert, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
 trait Io: Read + Write {}
 impl<T: Read + Write> Io for T {}
 
@@ -253,55 +320,94 @@ impl Protocol {
     }
 }
 
-fn secure(mut tcp: TcpStream, client: bool) -> Result<(Box<dyn Io>, String, Protocol)> {
+struct Channel {
+    stream: Box<dyn Io>,
+    code: String,
+    protocol: Protocol,
+    peer: Option<Fingerprint>,
+}
+
+fn secure(mut tcp: TcpStream, client: bool, identity: Option<&Identity>) -> Result<Channel> {
     tcp.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
     tcp.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
     tcp.set_nodelay(true)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(CableCertificate(provider.signature_verification_algorithms));
     let label = b"EXPORTER-Channel-Binding";
-    let versions = vec![
+    let mut versions = vec![
         PARALLEL_RESUME_PROTOCOL.to_vec(),
         STREAM_PROTOCOL.to_vec(),
         PREVIEW_PROTOCOL.to_vec(),
         PROTOCOL.to_vec(),
     ];
-    let (stream, material, protocol): (Box<dyn Io>, [u8; 32], Protocol) = if client {
-        let verifier = CompareOnScreen(provider.signature_verification_algorithms);
-        let mut config = ClientConfig::builder_with_provider(provider)
+    if identity.is_some() {
+        versions.insert(0, DEVICE_PROTOCOL.to_vec());
+    }
+    let negotiated = |state: &rustls::CommonState| -> Result<_> {
+        if state.alpn_protocol() == Some(DEVICE_PROTOCOL) {
+            let local = identity.context("Device identity was not enabled")?;
+            let cert = state
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .context("Missing computer certificate")?;
+            let peer = pairing::fingerprint(cert);
+            ensure!(
+                peer != local.fingerprint(),
+                "Both computers have the same identity. Forget this pairing and try again."
+            );
+            Ok((Protocol::ParallelResume, Some(peer)))
+        } else {
+            Ok((negotiated_protocol(state.alpn_protocol())?, None))
+        }
+    };
+    let (stream, material, protocol, peer);
+    if client {
+        let builder = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
+            .with_custom_certificate_verifier(verifier);
+        let mut config = if let Some(identity) = identity {
+            let (cert, key) = identity.credentials();
+            builder.with_client_auth_cert(cert, key)?
+        } else {
+            builder.with_no_client_auth()
+        };
         config.alpn_protocols = versions;
         let mut conn = ClientConnection::new(
             Arc::new(config),
             ServerName::try_from("usb-transfer.local")?,
         )?;
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
-        let protocol = negotiated_protocol(conn.alpn_protocol())?;
-        let material = conn.export_keying_material([0; 32], label, Some(&[]))?;
-        (Box::new(StreamOwned::new(conn, tcp)), material, protocol)
+        (protocol, peer) = negotiated(&conn)?;
+        material = conn.export_keying_material([0; 32], label, Some(&[]))?;
+        stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
     } else {
-        let key = generate_simple_self_signed(vec!["usb-transfer.local".into()])?;
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![key.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
-            )?;
+        let builder = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
+        let (builder, (cert, key)) = match identity {
+            Some(device) => (
+                builder.with_client_cert_verifier(verifier),
+                device.credentials(),
+            ),
+            None => (
+                builder.with_no_client_auth(),
+                Identity::generate()?.credentials(),
+            ),
+        };
+        let mut config = builder.with_single_cert(cert, key)?;
         config.alpn_protocols = versions;
         let mut conn = ServerConnection::new(Arc::new(config))?;
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
-        let protocol = negotiated_protocol(conn.alpn_protocol())?;
-        let material = conn.export_keying_material([0; 32], label, Some(&[]))?;
-        (Box::new(StreamOwned::new(conn, tcp)), material, protocol)
-    };
-    Ok((
+        (protocol, peer) = negotiated(&conn)?;
+        material = conn.export_keying_material([0; 32], label, Some(&[]))?;
+        stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
+    }
+    Ok(Channel {
         stream,
-        pairing_code(material[..10].try_into().unwrap()),
+        code: pairing_code(material[..10].try_into().unwrap()),
         protocol,
-    ))
+        peer,
+    })
 }
 
 fn negotiated_protocol(protocol: Option<&[u8]>) -> Result<Protocol> {
@@ -345,18 +451,28 @@ fn pairing_code(material: [u8; 10]) -> String {
     code
 }
 
+enum Consent {
+    Decline,
+    Once,
+    Remember,
+}
+
 fn confirm(
     stream: &mut impl Io,
     requests: &mpsc::Receiver<Command>,
     updates: &Updates,
-) -> Result<bool> {
+    can_remember: bool,
+) -> Result<Consent> {
     let deadline = Instant::now() + APPROVAL_TIMEOUT;
     let mut local = 0;
     loop {
         match requests.try_recv() {
             Ok(Command::Confirm(true)) => local = 1,
             Ok(Command::Confirm(false)) => local = 2,
-            Ok(Command::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
+            Ok(Command::ConfirmAndRemember) if can_remember => local = 3,
+            Ok(Command::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => {
+                return Ok(Consent::Decline);
+            }
             Ok(_) => emit(
                 updates,
                 Event::Error("Confirm the pairing code first.".into()),
@@ -370,14 +486,79 @@ fn confirm(
         stream.flush()?;
         let mut peer = [0];
         stream.read_exact(&mut peer)?;
+        ensure!(
+            peer[0] <= 2 || (can_remember && peer[0] == 3),
+            "Invalid pairing response"
+        );
         match (local, peer[0]) {
-            (2, _) => return Ok(false),
+            (2, _) => return Ok(Consent::Decline),
             (_, 2) => bail!("The other computer declined or timed out while pairing."),
-            (1, 1) => return Ok(true),
-            (_, 0 | 1) => thread::sleep(POLL_INTERVAL),
-            _ => bail!("Invalid pairing response"),
+            (3, 3) => return Ok(Consent::Remember),
+            (1 | 3, 1 | 3) => return Ok(Consent::Once),
+            _ => thread::sleep(POLL_INTERVAL),
         }
     }
+}
+
+fn both(stream: &mut impl Io, local: bool) -> Result<bool> {
+    stream.write_all(&[u8::from(local)])?;
+    stream.flush()?;
+    let mut peer = [0];
+    stream.read_exact(&mut peer)?;
+    ensure!(peer[0] <= 1, "Invalid computer recognition response");
+    Ok(local && peer[0] == 1)
+}
+
+fn authorize(
+    channel: &mut Channel,
+    device: Option<(&PairingStore, Identity)>,
+    requests: &mpsc::Receiver<Command>,
+    updates: &Updates,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
+    let stream = &mut channel.stream;
+    let Some(peer) = channel.peer else {
+        // A previous app or the CLI always goes through the original code check.
+        emit(updates, Event::PairCode(channel.code.clone()));
+        return Ok(matches!(
+            confirm(stream, requests, updates, false)?,
+            Consent::Once
+        ));
+    };
+    let (store, identity) = device.context("Missing local identity")?;
+    if both(stream, identity.peer == Some(peer))? {
+        emit(updates, Event::Remembered);
+        return Ok(true);
+    }
+    emit(
+        updates,
+        Event::PairDevice {
+            code: channel.code.clone(),
+            replacing: identity.peer.is_some() && identity.peer != Some(peer),
+        },
+    );
+    match confirm(stream, requests, updates, true)? {
+        Consent::Decline => return Ok(false),
+        Consent::Once => {}
+        Consent::Remember => {
+            ensure!(!cancelled.load(Ordering::Relaxed), "Pairing canceled");
+            let saved = store.remember(identity, peer);
+            if saved.is_ok() {
+                emit(updates, Event::Remembered);
+            }
+            if !both(stream, saved.is_ok())? {
+                let reason = match saved {
+                    Err(error) => format!("Could not save this pairing. {error}"),
+                    Ok(()) => "The other computer could not save this pairing.".to_owned(),
+                };
+                emit(
+                    updates,
+                    Event::Error(format!("{reason} Compare codes again next time.")),
+                );
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -964,12 +1145,20 @@ fn run(
     requests: &mpsc::Receiver<Command>,
     updates: &Updates,
     cancelled: &AtomicBool,
+    store: Option<&PairingStore>,
 ) -> Result<()> {
-    let (mut stream, code, protocol) = secure(tcp, client)?;
-    emit(updates, Event::PairCode(code));
-    if !confirm(&mut stream, requests, updates)? {
+    let device = store.map(|s| s.identity().map(|id| (s, id))).transpose()?;
+    let mut channel = secure(tcp, client, device.as_ref().map(|(_, id)| id))?;
+    if !authorize(&mut channel, device, requests, updates, cancelled)?
+        || cancelled.load(Ordering::Relaxed)
+    {
         return Ok(());
     }
+    let Channel {
+        mut stream,
+        protocol,
+        ..
+    } = channel;
     emit(updates, Event::Paired);
 
     let mut offer_turn = client;
@@ -1092,6 +1281,15 @@ mod tests {
     }
 
     fn endpoint(socket: TcpStream, client: bool, to: PathBuf) -> Endpoint {
+        endpoint_with_store(socket, client, to, None)
+    }
+
+    fn endpoint_with_store(
+        socket: TcpStream,
+        client: bool,
+        to: PathBuf,
+        store: Option<PairingStore>,
+    ) -> Endpoint {
         let (commands, requests) = mpsc::channel();
         let (send, events) = mpsc::channel();
         let updates = Updates {
@@ -1107,6 +1305,7 @@ mod tests {
                 &requests,
                 &updates,
                 &AtomicBool::new(false),
+                store.as_ref(),
             ) {
                 emit(&updates, Event::Error(format!("{error:#}")));
             }
@@ -1155,6 +1354,194 @@ mod tests {
         right.commands.send(Command::Confirm(true)).unwrap();
         for peer in [left, right] {
             peer.next(|event| matches!(event, Event::Paired).then_some(()));
+        }
+    }
+
+    #[cfg(unix)]
+    mod desktop {
+        use super::*;
+
+        fn open(
+            base: &Path,
+            left: Option<&PairingStore>,
+            right: Option<&PairingStore>,
+        ) -> (Endpoint, Endpoint) {
+            let (a, b) = loopback();
+            let output = base.join("output");
+            fs::create_dir_all(&output).unwrap();
+            (
+                endpoint_with_store(a, true, output.clone(), left.cloned()),
+                endpoint_with_store(b, false, output, right.cloned()),
+            )
+        }
+
+        fn next(peer: &Endpoint) -> Event {
+            peer.events.recv_timeout(Duration::from_secs(6)).unwrap()
+        }
+
+        fn code(peer: &Endpoint, old: bool) -> String {
+            match next(peer) {
+                Event::PairDevice { code, replacing } => {
+                    assert_eq!(replacing, old);
+                    code
+                }
+                event => panic!("Expected a fresh code, got {event:?}"),
+            }
+        }
+
+        fn known(peer: &Endpoint) {
+            assert!(matches!(next(peer), Event::Remembered));
+            assert!(matches!(next(peer), Event::Paired));
+        }
+
+        fn remember(base: &Path, a: &PairingStore, b: &PairingStore) -> Result<()> {
+            let (left, right) = open(base, Some(a), Some(b));
+            assert_eq!(code(&left, false), code(&right, false));
+            left.commands.send(Command::ConfirmAndRemember)?;
+            assert!(
+                left.events
+                    .recv_timeout(Duration::from_millis(220))
+                    .is_err()
+            );
+            assert!(!a.remembered()? && !b.remembered()?);
+            right.commands.send(Command::ConfirmAndRemember)?;
+            known(&left);
+            known(&right);
+            Ok(())
+        }
+
+        #[test]
+        fn one_match_survives_restart_and_role_reversal_but_files_still_need_consent() -> Result<()>
+        {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let store = |name| PairingStore::new(base.join(name));
+            remember(base, &store("Mac"), &store("Ubuntu"))?;
+            let (ubuntu, mac) = open(base, Some(&store("Ubuntu")), Some(&store("Mac")));
+            known(&mac);
+            known(&ubuntu);
+            let file = base.join("example.txt");
+            fs::write(&file, b"only by request")?;
+            for (sender, receiver) in [(&mac, &ubuntu), (&ubuntu, &mac)] {
+                sender.commands.send(Command::Send(vec![file.clone()]))?;
+                receiver.next(|event| matches!(event, Event::Incoming { .. }).then_some(()));
+                let dest = base.join("output/example.txt");
+                assert!(!dest.exists());
+                receiver
+                    .commands
+                    .send(Command::Approve(Some(base.join("output"))))?;
+                receiver.next(|event| {
+                    matches!(
+                        event,
+                        Event::Completed {
+                            receiving: true,
+                            ..
+                        }
+                    )
+                    .then_some(())
+                });
+                sender.next(|event| {
+                    matches!(
+                        event,
+                        Event::Completed {
+                            receiving: false,
+                            ..
+                        }
+                    )
+                    .then_some(())
+                });
+                assert_eq!(fs::read(&dest)?, b"only by request");
+                fs::remove_file(dest)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn forgetting_on_either_side_requires_both_codes_again() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let a = PairingStore::new(base.join("a"));
+            let b = PairingStore::new(base.join("b"));
+            remember(base, &a, &b)?;
+            a.forget()?;
+            let (left, right) = open(base, Some(&a), Some(&b));
+            assert_eq!(code(&left, false), code(&right, true));
+            left.commands.send(Command::ConfirmAndRemember)?;
+            right.commands.send(Command::Confirm(false))?;
+            assert!(matches!(next(&right), Event::Disconnected));
+            assert!(!a.remembered()? && b.remembered()?);
+            Ok(())
+        }
+
+        #[test]
+        fn different_peer_does_not_replace_an_existing_pair_without_both_choices() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let a = PairingStore::new(base.join("a"));
+            let b = PairingStore::new(base.join("b"));
+            let c = PairingStore::new(base.join("c"));
+            remember(base, &a, &b)?;
+            {
+                let (left, right) = open(base, Some(&a), Some(&c));
+                assert_eq!(code(&left, true), code(&right, false));
+                left.commands.send(Command::Confirm(true))?;
+                right.commands.send(Command::ConfirmAndRemember)?;
+                assert!(matches!(next(&left), Event::Paired));
+                assert!(matches!(next(&right), Event::Paired));
+            }
+            assert!(!c.remembered()?);
+            let (left, right) = open(base, Some(&a), Some(&b));
+            known(&left);
+            known(&right);
+            Ok(())
+        }
+
+        #[test]
+        fn one_sided_recognition_is_never_enough() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let a = PairingStore::new(base.join("a"));
+            let b = PairingStore::new(base.join("b"));
+            let c = PairingStore::new(base.join("c"));
+            remember(base, &a, &b)?;
+            {
+                let (left, right) = open(base, Some(&a), Some(&c));
+                assert_eq!(code(&left, true), code(&right, false));
+                left.commands.send(Command::ConfirmAndRemember)?;
+                right.commands.send(Command::ConfirmAndRemember)?;
+                known(&left);
+                known(&right);
+            }
+            let (left, right) = open(base, Some(&a), Some(&b));
+            assert_eq!(code(&left, true), code(&right, false));
+            Ok(())
+        }
+
+        #[test]
+        fn an_older_peer_still_requires_the_original_code_in_either_role() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let a = PairingStore::new(base.join("a"));
+            for (client, server) in [(None, Some(&a)), (Some(&a), None)] {
+                let (left, right) = open(base, client, server);
+                pair(&left, &right);
+            }
+            assert!(!a.remembered()?);
+            Ok(())
+        }
+
+        #[test]
+        fn copied_identity_does_not_pair_with_itself() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let a = PairingStore::new(base.join("a"));
+            let b = PairingStore::new(base.join("b"));
+            remember(base, &a, &b)?;
+            let (left, right) = open(base, Some(&a), Some(&a));
+            for peer in [&left, &right] {
+                assert!(matches!(next(peer), Event::Error(_)));
+            }
+            Ok(())
         }
     }
 
@@ -1390,17 +1777,27 @@ mod tests {
         control.attach(&receiver)?;
         thread::scope(|scope| -> Result<()> {
             scope.spawn(|| {
-                let result = secure(sender, true).and_then(|(mut stream, _, protocol)| {
-                    transfer::send(
-                        &mut stream,
-                        batch,
-                        ResumeVerification::silent(protocol == Protocol::ParallelResume),
-                        |_, _| {},
-                    )
-                });
+                let result = secure(sender, true, None).and_then(
+                    |Channel {
+                         mut stream,
+                         protocol,
+                         ..
+                     }| {
+                        transfer::send(
+                            &mut stream,
+                            batch,
+                            ResumeVerification::silent(protocol == Protocol::ParallelResume),
+                            |_, _| {},
+                        )
+                    },
+                );
                 let _ = finished.send(result);
             });
-            let (mut stream, _, protocol) = secure(receiver, false)?;
+            let Channel {
+                mut stream,
+                protocol,
+                ..
+            } = secure(receiver, false, None)?;
             let destination = Destination::open(output)?;
             let received = transfer::receive(
                 &mut stream,

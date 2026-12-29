@@ -2,7 +2,7 @@
 
 ## Desktop app
 
-Open [USB Direct Transfer](DESKTOP.md) on both computers and choose **Pair**. The app prefers Thunderbolt when available and sets up USB 2 automatically when needed. Approve the Ubuntu system prompt if it appears, then compare pairing codes. The app supports encrypted file and folder transfers without running the scripts below.
+Open [USB Direct Transfer](DESKTOP.md) on Ubuntu and the Mac. Choose **Pair** and confirm the matching code once on both computers. The apps remember each other and reconnect over USB 2 or Thunderbolt. Choose files or folders on either computer to send them to the other. No script, Wi-Fi, router or internet connection is required.
 
 ## Standalone USB scripts
 

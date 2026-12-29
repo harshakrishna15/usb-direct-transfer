@@ -226,7 +226,8 @@ fn interactive(options: Options, to: &Path) -> Result<()> {
                 match event {
                     Event::Link(link) => println!("{link}"),
                     Event::Status(status) | Event::PairingPortBusy(status) => println!("{status}"),
-                    Event::PairCode(code) => {
+                    Event::Remembered => {}
+                    Event::PairCode(code) | Event::PairDevice { code, .. } => {
                         println!("Pairing code: {code}");
                         println!(
                             "Compare the code on both computers. Type yes if they match, or no."

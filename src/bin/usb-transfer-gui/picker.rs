@@ -49,6 +49,7 @@ impl Directory {
 }
 
 pub(super) struct FilePicker {
+    pub(super) direct: bool,
     home: PathBuf,
     directory: PathBuf,
     location: String,
@@ -60,12 +61,13 @@ pub(super) struct FilePicker {
 }
 
 impl FilePicker {
-    pub(super) fn new(ctx: &egui::Context, previous: Option<PathBuf>) -> Self {
+    pub(super) fn new(ctx: &egui::Context, previous: Option<PathBuf>, direct: bool) -> Self {
         let home = std::env::home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         let directory = previous.unwrap_or_else(|| home.clone());
         let mut picker = Self {
+            direct,
             home,
             directory: PathBuf::new(),
             location: String::new(),
@@ -121,7 +123,7 @@ impl FilePicker {
         self.reading = None;
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> Option<Vec<PathBuf>> {
+    pub(super) fn show(&mut self, ctx: &egui::Context, ready: bool) -> Option<Vec<PathBuf>> {
         self.update();
         let bounds = ctx.content_rect();
         let width = (bounds.width() - 60.0).min(540.0);
@@ -131,7 +133,7 @@ impl FilePicker {
             .frame(egui::Frame::popup(&ctx.style()).inner_margin(16.0))
             .show(ctx, |ui| {
                 ui.set_width(width);
-                heading(ui, "Add files and folders");
+                heading(ui, "Choose files and folders");
                 self.navigation_ui(ui);
                 ui.separator();
                 ui.allocate_ui_with_layout(
@@ -145,13 +147,17 @@ impl FilePicker {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if self.selected.is_empty() {
-                        ui.weak("Check items to add");
+                        ui.weak("Select items");
                     } else {
                         ui.weak(format!("{} selected", item_count(self.selected.len())));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let add =
-                            primary_button(ui, "Add items", !self.selected.is_empty()).clicked();
+                        let label = if self.direct && ready {
+                            format!("Send to {}", super::OTHER_COMPUTER)
+                        } else {
+                            "Select items".to_owned()
+                        };
+                        let add = primary_button(ui, &label, !self.selected.is_empty()).clicked();
                         if quiet_button(ui, "Cancel").clicked() {
                             ui.close();
                         }

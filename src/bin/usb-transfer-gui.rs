@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use indexmap::IndexSet;
 use usb_direct_transfer::{
-    Command, ConnectionMonitor, ConnectionReport, Event, LinkStatus, Options, Pending,
-    PreparationProgress, Session, Summary, Transport, discard, pending, probe_peer,
-    start_with_notify,
+    Command, ConnectionMonitor, ConnectionReport, Event, LinkStatus, Options, PairingStore,
+    Pending, PreparationProgress, Session, Summary, Transport, discard, pending, probe_peer,
+    start_desktop,
 };
 
 #[path = "usb-transfer-gui/picker.rs"]
@@ -28,13 +28,21 @@ mod view;
 use picker::FilePicker;
 
 const TITLE: &str = "USB Direct Transfer";
+const APP_ID: &str = "usb-direct-transfer";
+const OTHER_COMPUTER: &str = if cfg!(target_os = "linux") {
+    "Mac"
+} else if cfg!(target_os = "macos") {
+    "Ubuntu"
+} else {
+    "the other computer"
+};
 const DESTINATION_KEY: &str = "destination";
 const RATE_STALE_AFTER: Duration = Duration::from_secs(3);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_app_id("usb-direct-transfer")
+            .with_app_id(APP_ID)
             .with_decorations(true)
             .with_inner_size([720.0, 580.0])
             .with_min_inner_size([440.0, 480.0])
@@ -172,8 +180,7 @@ enum TransferResult {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
-    Receive,
-    Send,
+    Transfers,
     Settings,
 }
 
@@ -188,9 +195,32 @@ enum Pairing {
     Disconnecting,
 }
 
+/// Auto-connect at most once per attachment. An approval refusal, Cancel or
+/// Disconnect must leave the app idle until the user acts or changes cables.
+#[derive(Default)]
+struct Reconnect {
+    last: Option<String>,
+}
+
+impl Reconnect {
+    fn observe(&mut self, attachment: Option<String>, enabled: bool, idle: bool) -> bool {
+        if self.last == attachment {
+            return false;
+        }
+        self.last = attachment;
+        self.last.is_some() && enabled && idle
+    }
+}
+
 struct Desktop {
     session: Option<Session>,
     pairing: Pairing,
+    store: Option<PairingStore>,
+    storage_error: Option<String>,
+    remembered: bool,
+    reconnect: Reconnect,
+    remember_choice: Option<bool>,
+    replacing: bool,
     page: Page,
     interface_text: String,
     peer_text: String,
@@ -230,10 +260,27 @@ impl Desktop {
     fn new(context: &eframe::CreationContext<'_>) -> Self {
         view::configure_style(&context.egui_ctx);
         let (background_tx, background_rx) = mpsc::channel();
+        let store = eframe::storage_dir(APP_ID)
+            .filter(|dir| cfg!(unix) && dir.is_absolute())
+            .map(PairingStore::new);
+        let (remembered, storage_error) = match store.as_ref().map(PairingStore::remembered) {
+            Some(Ok(remembered)) => (remembered, None),
+            Some(Err(error)) => (
+                false,
+                Some(format!("Could not read the saved pairing. {error}")),
+            ),
+            None => (false, None),
+        };
         let mut app = Self {
             session: None,
             pairing: Pairing::Idle,
-            page: Page::Receive,
+            store,
+            storage_error,
+            remembered,
+            reconnect: Reconnect::default(),
+            remember_choice: None,
+            replacing: false,
+            page: Page::Transfers,
             interface_text: String::new(),
             peer_text: String::new(),
             session_detail: None,
@@ -243,7 +290,12 @@ impl Desktop {
                 .storage
                 .and_then(|storage| storage.get_string(DESTINATION_KEY))
                 .filter(|path| !path.is_empty())
-                .map(PathBuf::from),
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::home_dir()
+                        .map(|home| home.join("Downloads"))
+                        .filter(|p| p.is_dir())
+                }),
             queued: IndexSet::new(),
             last_sent: Vec::new(),
             incoming: None,
@@ -325,7 +377,16 @@ impl Desktop {
 
     fn update_background(&mut self, ctx: &egui::Context) {
         while let Ok(report) = self.connection_watch.updates.try_recv() {
+            let automatic = self.remembered
+                && self.interface_text.trim().is_empty()
+                && self.peer_text.trim().is_empty();
+            let connect =
+                self.reconnect
+                    .observe(report.attachment(), automatic, self.session.is_none());
             self.connection = Some(report);
+            if connect {
+                self.begin();
+            }
         }
         while let Ok(message) = self.background_rx.try_recv() {
             match message {
@@ -386,7 +447,35 @@ impl Desktop {
     }
 
     fn open_picker(&mut self, ctx: &egui::Context) {
-        self.picker = Some(FilePicker::new(ctx, self.picker_location.clone()));
+        self.picker = Some(FilePicker::new(
+            ctx,
+            self.picker_location.clone(),
+            self.can_send_picked(),
+        ));
+    }
+
+    fn can_send_picked(&self) -> bool {
+        matches!(self.pairing, Pairing::Paired)
+            && self.queued.is_empty()
+            && !self.sending
+            && !self.receiving
+            && self.incoming.is_none()
+    }
+
+    fn forget_computer(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        if let Some(store) = &self.store {
+            if let Err(error) = store.forget() {
+                self.storage_error = Some(format!("Could not forget this computer. {error}"));
+                return;
+            }
+            self.storage_error = None;
+            self.remembered = false;
+            self.last_sent.clear();
+            self.detail = None;
+        }
     }
 
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
@@ -406,9 +495,10 @@ impl Desktop {
 
     fn begin(&mut self) {
         let repaint = self.repaint.clone();
-        self.session = Some(start_with_notify(
+        self.session = Some(start_desktop(
             self.options(),
             self.destination.clone().unwrap_or_default(),
+            self.store.clone().filter(|_| self.storage_error.is_none()),
             move || repaint.wake_by_ref(),
         ));
         self.error = None;
@@ -420,6 +510,11 @@ impl Desktop {
     fn disconnect(&mut self, ctx: &egui::Context) {
         self.session.take();
         self.pairing = Pairing::Idle;
+        self.remember_choice = None;
+        // A picker previously opened for direct sending must never send to a later peer.
+        if let Some(picker) = &mut self.picker {
+            picker.direct = false;
+        }
         self.active_transport = None;
         self.incoming = None;
         self.sending = false;
@@ -446,8 +541,24 @@ impl Desktop {
         }
     }
 
+    fn compare(&mut self, code: String, remember: Option<bool>, replacing: bool) {
+        if matches!(self.pairing, Pairing::Disconnecting) {
+            return;
+        }
+        self.remember_choice = remember;
+        self.replacing = replacing;
+        self.pairing = Pairing::Compare(code);
+        self.detail = None;
+        self.page = Page::Transfers;
+    }
+
     fn confirm_pairing(&mut self, matching: bool) {
-        if self.send_command(Command::Confirm(matching)) {
+        let command = if matching && self.remember_choice == Some(true) {
+            Command::ConfirmAndRemember
+        } else {
+            Command::Confirm(matching)
+        };
+        if self.send_command(command) {
             self.pairing = if matching {
                 Pairing::WaitingForConfirmation
             } else {
@@ -523,14 +634,11 @@ impl Desktop {
                         self.pairing = Pairing::PortBusy;
                     }
                 }
-                Event::PairCode(code) if !matches!(self.pairing, Pairing::Disconnecting) => {
-                    self.pairing = Pairing::Compare(code);
-                    self.detail = None;
-                    if self.page == Page::Settings {
-                        self.page = Page::Receive;
-                    }
+                Event::PairCode(code) => self.compare(code, None, false),
+                Event::PairDevice { code, replacing } => {
+                    self.compare(code, Some(!replacing), replacing)
                 }
-                Event::PairCode(_) => {}
+                Event::Remembered => self.remembered = true,
                 Event::Paired => {
                     if !matches!(self.pairing, Pairing::Disconnecting) {
                         self.pairing = Pairing::Paired;
@@ -540,7 +648,7 @@ impl Desktop {
                 Event::Incoming { names, bytes } => {
                     self.incoming = Some(Incoming { names, bytes });
                     self.detail = None;
-                    self.page = Page::Receive;
+                    self.page = Page::Transfers;
                 }
                 Event::IncomingClosed { accepted } => {
                     self.incoming = None;
@@ -613,8 +721,9 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.update_background(ctx);
+        // Process link loss before a new attachment arriving in the same frame.
         self.update_session(ctx);
+        self.update_background(ctx);
         self.update_save_dialog(ctx);
         let dropped: Vec<_> = ctx.input(|input| {
             input
@@ -627,18 +736,27 @@ impl eframe::App for Desktop {
         if !dropped.is_empty() {
             self.add_paths(dropped);
             if self.incoming.is_none() {
-                self.page = Page::Send;
+                self.page = Page::Transfers;
             }
         }
         self.draw(ctx, frame);
-        if let Some(picker) = self.picker.as_mut()
-            && let Some(paths) = picker.show(ctx)
-        {
-            if !paths.is_empty() {
-                self.picker_location = Some(picker.directory().to_path_buf());
-                self.add_paths(paths);
+        // An incoming transfer or code comparison takes precedence over the picker.
+        if self.incoming.is_none() && !matches!(self.pairing, Pairing::Compare(_)) {
+            let ready = self.can_send_picked();
+            if let Some(picker) = self.picker.as_mut()
+                && let Some(paths) = picker.show(ctx, ready)
+            {
+                let picker = self.picker.take().unwrap();
+                if !paths.is_empty() {
+                    self.picker_location = Some(picker.directory().to_path_buf());
+                    if !(picker.direct && ready && self.send(paths.clone())) {
+                        self.add_paths(paths);
+                        if matches!(self.pairing, Pairing::Idle) {
+                            self.begin();
+                        }
+                    }
+                }
             }
-            self.picker = None;
         }
     }
 
@@ -682,6 +800,32 @@ fn size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_has_one_attempt_per_attachment_and_honors_disconnect() {
+        let mut reconnect = Reconnect::default();
+        let usb = || Some("usb/3-4:11".to_string());
+        assert!(!reconnect.observe(None, true, true));
+        assert!(reconnect.observe(usb(), true, true));
+        assert!(!reconnect.observe(usb(), true, false));
+        assert!(!reconnect.observe(usb(), true, true));
+        assert!(!reconnect.observe(None, true, true));
+        assert!(reconnect.observe(usb(), true, true));
+        assert!(reconnect.observe(Some("usb/3-4:12".into()), true, true));
+        assert!(!reconnect.observe(None, true, true));
+        assert!(reconnect.observe(Some("thunderbolt/bridge0".into()), true, true));
+    }
+
+    #[test]
+    fn unknown_or_explicitly_selected_links_do_not_auto_start() {
+        let mut reconnect = Reconnect::default();
+        let link = || Some("usb/3-4:15".to_string());
+        assert!(!reconnect.observe(link(), false, true));
+        assert!(!reconnect.observe(link(), true, true));
+        assert!(!reconnect.observe(None, true, false));
+        assert!(!reconnect.observe(link(), true, false));
+        assert!(!reconnect.observe(link(), true, true));
+    }
 
     #[test]
     fn transfer_rate_excludes_resumed_bytes_and_waits_for_a_sample() {

@@ -1,20 +1,34 @@
 # USB Direct Transfer for Ubuntu and macOS
 
-Send files and folders in either direction over USB or Thunderbolt. The desktop app sets up the connection when you choose **Pair**. Leave **Settings → Manual pairing** on **Automatic**. You can skip the USB setup script and the Mac Terminal commands.
+Choose files or folders on either computer. The app sends them directly to the other computer over the cable. Both apps use the same **Transfers** screen. No script, Wi-Fi, router or internet connection is required.
 
-## Pair the computers
+## Connect the first time
 
-1. Connect the unlocked Mac directly to Ubuntu with a USB-C data cable. Keep the Mac awake and allow the accessory if macOS asks.
-2. Open **USB Direct Transfer** on both computers. Choose **Pair** on each. You can start on either side.
-3. If Ubuntu asks to run **usb-ncm**, approve the request in the system dialog. The app continues automatically. Allow local network access on the Mac if prompted.
-4. Compare the pairing codes on both screens. Approve on both computers only if the codes match.
-5. On the sender, use **Send → Add items** or drag files and folders into the app. On the receiver, review the selection and choose a save folder before accepting.
+1. Open the updated app on both computers. Connect the unlocked Mac directly to Ubuntu with a USB-C data cable or Thunderbolt cable. Allow the accessory if macOS asks.
+2. Choose **Pair** on both computers. Leave **Settings → Manual pairing** on **Automatic**.
+3. If Ubuntu asks to run **usb-ncm**, approve it in the system dialog. Allow local network access on the Mac if prompted.
+4. Compare the codes. Only if they match, leave **Remember this computer and reconnect automatically** checked and select **Codes match** on both screens.
 
-The app uses an encrypted session and verifies the received files. To change cables, choose **Disconnect** and pair again. If the cable comes out, the session ends. The app keeps verified data for retries and never moves a session to Wi-Fi. Pair again and retry the same selection into the same destination to reuse saved progress.
+## Send either way
+
+1. In **Transfers** on the computer with the files, click **Choose files and folders…**. Check the items and choose **Send to Mac** on Ubuntu or **Send to Ubuntu** on the Mac. You can also drop items into the app, review the list and click the same send button. Items picked before pairing are held for review.
+2. The other app shows the incoming items and size. Check the save folder and choose **Accept transfer** or **Decline**. The initial folder is Downloads when available. To change it, click **Save folder**.
+
+Each offer needs approval, even for remembered computers. The app encrypts transfers and verifies the received files. To retry an interrupted transfer, use the same selection and destination to reuse verified progress. The app never switches an active transfer to a different link.
+
+## Reconnect and forget
+
+Open both apps and plug in either cable. The apps check the saved computer automatically. Ubuntu may ask for permission to start its temporary USB adapter again. This system prompt is separate from the pairing code.
+
+Each user account remembers one other computer. Both apps must agree to save the pairing. The app stores its private TLS key, certificate and the fingerprint of the other computer’s certificate in a private file under its application data directory. Keep it private. Each connection checks the certificates on both sides before skipping code comparison. Older versions and the command-line tool still require a code each time.
+
+Choose **Disconnect** to stop. Choose **Pair** to reconnect on the same cable, or unplug it and connect again. To remove the saved pairing, disconnect first, then open **Settings → Remembered computer → Forget computer**. Forgetting on either side requires another code comparison. Replacing a different remembered computer requires explicit approval.
 
 ## What the app detects
 
-| Connection | What happens when you choose Pair |
+The USB 2 path uses the same Apple USB networking method as the standalone script. Thunderbolt uses its own direct network interface. Both carry IP traffic inside the cable. Discovery and transfer sockets are bound to the selected cable interface. Local network permission on the Mac allows this communication.
+
+| Connection | What happens when connecting |
 | --- | --- |
 | Thunderbolt or USB4 networking | The app prefers a ready Thunderbolt network on both machines. It uses the operating system’s adapter directly. |
 | Apple USB-C Charge Cable with USB 2 data | Ubuntu identifies the Mac at 480 Mbit/s and displays **USB 2**. macOS identifies its Apple USB network adapter and displays **USB**. |
@@ -57,4 +71,4 @@ open "target/release/USB Direct Transfer.app"
 
 Run `cargo test --locked --release --all-features` for the app and USB helper tests. To include the separate large-file test, run `cargo test --locked --release --lib encrypted_loopback_transfers_a_file_larger_than_four_gib -- --ignored`.
 
-For a hardware check, start with the Apple charging cable and no helper running. Pair, compare codes and send a small test folder in each direction. Verify that the temporary adapter disappears after disconnect. Repeat with a Thunderbolt cable and confirm the app shows Thunderbolt without a USB authorization prompt.
+For a hardware check, start with the Apple charging cable and no helper running. Pair, remember the computers and send a small test folder in each direction. Verify that the temporary adapter disappears after disconnect. Switch to Thunderbolt, then back to USB 2. Each cable should reconnect without another code. Check that Thunderbolt skips USB authorization and that forgetting either computer restores code comparison.
