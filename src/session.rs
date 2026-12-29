@@ -28,6 +28,9 @@ const PREVIEW_PROTOCOL: &[u8] = b"usb-direct-transfer/2";
 const STREAM_PROTOCOL: &[u8] = b"usb-direct-transfer/4";
 const PARALLEL_RESUME_PROTOCOL: &[u8] = b"usb-direct-transfer/5";
 const DEVICE_PROTOCOL: &[u8] = b"usb-direct-transfer/6";
+// Offered only on an automatically selected direct cable with no saved peer.
+// Both installs have to offer this mode. Existing pins always use version 6.
+const FIRST_CABLE_PROTOCOL: &[u8] = b"usb-direct-transfer/7";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MIN_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -187,7 +190,7 @@ pub fn start_desktop(
                 &requests,
                 &updates,
                 &worker_control.cancelled,
-                store.as_ref(),
+                store.as_ref().map(|store| (store, options.automatic())),
             )
         })();
         if let Err(error) = result
@@ -259,7 +262,7 @@ impl ServerCertVerifier for CableCertificate {
 
 impl ClientCertVerifier for CableCertificate {
     fn client_auth_mandatory(&self) -> bool {
-        // Older peers cannot present certificates. Version 6 enforces both
+        // Older peers cannot present certificates. Desktop protocols enforce both
         // certificates after negotiation and cannot use this compatibility path.
         false
     }
@@ -322,12 +325,18 @@ impl Protocol {
 
 struct Channel {
     stream: Box<dyn Io>,
-    code: String,
+    binding: [u8; 10],
     protocol: Protocol,
     peer: Option<Fingerprint>,
+    first_cable: bool,
 }
 
-fn secure(mut tcp: TcpStream, client: bool, identity: Option<&Identity>) -> Result<Channel> {
+fn secure(
+    mut tcp: TcpStream,
+    client: bool,
+    identity: Option<&Identity>,
+    automatic: bool,
+) -> Result<Channel> {
     tcp.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
     tcp.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
     tcp.set_nodelay(true)?;
@@ -340,11 +349,15 @@ fn secure(mut tcp: TcpStream, client: bool, identity: Option<&Identity>) -> Resu
         PREVIEW_PROTOCOL.to_vec(),
         PROTOCOL.to_vec(),
     ];
-    if identity.is_some() {
+    if let Some(local) = identity {
         versions.insert(0, DEVICE_PROTOCOL.to_vec());
+        if automatic && local.peer.is_none() {
+            versions.insert(0, FIRST_CABLE_PROTOCOL.to_vec());
+        }
     }
     let negotiated = |state: &rustls::CommonState| -> Result<_> {
-        if state.alpn_protocol() == Some(DEVICE_PROTOCOL) {
+        let first_cable = state.alpn_protocol() == Some(FIRST_CABLE_PROTOCOL);
+        if first_cable || state.alpn_protocol() == Some(DEVICE_PROTOCOL) {
             let local = identity.context("Device identity was not enabled")?;
             let cert = state
                 .peer_certificates()
@@ -355,12 +368,16 @@ fn secure(mut tcp: TcpStream, client: bool, identity: Option<&Identity>) -> Resu
                 peer != local.fingerprint(),
                 "Both computers have the same identity. Forget this pairing and try again."
             );
-            Ok((Protocol::ParallelResume, Some(peer)))
+            ensure!(
+                !first_cable || (automatic && local.peer.is_none()),
+                "Unexpected first-use pairing"
+            );
+            Ok((Protocol::ParallelResume, Some(peer), first_cable))
         } else {
-            Ok((negotiated_protocol(state.alpn_protocol())?, None))
+            Ok((negotiated_protocol(state.alpn_protocol())?, None, false))
         }
     };
-    let (stream, material, protocol, peer);
+    let (stream, material, protocol, peer, first_cable);
     if client {
         let builder = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -378,7 +395,7 @@ fn secure(mut tcp: TcpStream, client: bool, identity: Option<&Identity>) -> Resu
             ServerName::try_from("usb-transfer.local")?,
         )?;
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
-        (protocol, peer) = negotiated(&conn)?;
+        (protocol, peer, first_cable) = negotiated(&conn)?;
         material = conn.export_keying_material([0; 32], label, Some(&[]))?;
         stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
     } else {
@@ -398,15 +415,16 @@ fn secure(mut tcp: TcpStream, client: bool, identity: Option<&Identity>) -> Resu
         config.alpn_protocols = versions;
         let mut conn = ServerConnection::new(Arc::new(config))?;
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
-        (protocol, peer) = negotiated(&conn)?;
+        (protocol, peer, first_cable) = negotiated(&conn)?;
         material = conn.export_keying_material([0; 32], label, Some(&[]))?;
         stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
     }
     Ok(Channel {
         stream,
-        code: pairing_code(material[..10].try_into().unwrap()),
+        binding: material[..10].try_into().unwrap(),
         protocol,
         peer,
+        first_cable,
     })
 }
 
@@ -519,13 +537,41 @@ fn authorize(
     let stream = &mut channel.stream;
     let Some(peer) = channel.peer else {
         // A previous app or the CLI always goes through the original code check.
-        emit(updates, Event::PairCode(channel.code.clone()));
+        emit(updates, Event::PairCode(pairing_code(channel.binding)));
         return Ok(matches!(
             confirm(stream, requests, updates, false)?,
             Consent::Once
         ));
     };
     let (store, identity) = device.context("Missing local identity")?;
+    if channel.first_cable {
+        // Trust on first use on the physical cable. Both TLS CertificateVerify
+        // signatures have been checked. Confirm that both peers saw each other's
+        // certificate before atomically pinning either end. No file offer or
+        // name can be exchanged until both saves succeed.
+        ensure!(
+            identity.peer.is_none(),
+            "This computer already has a saved pairing"
+        );
+        stream.write_all(&peer)?;
+        stream.flush()?;
+        let mut seen = [0; 32];
+        stream.read_exact(&mut seen)?;
+        ensure!(
+            seen == identity.fingerprint(),
+            "The other app saw a different cable identity"
+        );
+        ensure!(!cancelled.load(Ordering::Relaxed), "Connection canceled");
+        let saved = store.remember(identity, peer);
+        let confirmed = both(stream, saved.is_ok())?;
+        saved.context("Could not save the new cable pairing")?;
+        emit(updates, Event::Remembered);
+        ensure!(
+            confirmed,
+            "The other computer could not save the pairing. Check its settings and reconnect."
+        );
+        return Ok(true);
+    }
     if both(stream, identity.peer == Some(peer))? {
         emit(updates, Event::Remembered);
         return Ok(true);
@@ -533,7 +579,7 @@ fn authorize(
     emit(
         updates,
         Event::PairDevice {
-            code: channel.code.clone(),
+            code: pairing_code(channel.binding),
             replacing: identity.peer.is_some() && identity.peer != Some(peer),
         },
     );
@@ -1145,10 +1191,13 @@ fn run(
     requests: &mpsc::Receiver<Command>,
     updates: &Updates,
     cancelled: &AtomicBool,
-    store: Option<&PairingStore>,
+    pairing: Option<(&PairingStore, bool)>,
 ) -> Result<()> {
-    let device = store.map(|s| s.identity().map(|id| (s, id))).transpose()?;
-    let mut channel = secure(tcp, client, device.as_ref().map(|(_, id)| id))?;
+    let automatic = pairing.is_some_and(|(_, automatic)| automatic);
+    let device = pairing
+        .map(|(s, _)| s.identity().map(|id| (s, id)))
+        .transpose()?;
+    let mut channel = secure(tcp, client, device.as_ref().map(|(_, id)| id), automatic)?;
     if !authorize(&mut channel, device, requests, updates, cancelled)?
         || cancelled.load(Ordering::Relaxed)
     {
@@ -1288,7 +1337,7 @@ mod tests {
         socket: TcpStream,
         client: bool,
         to: PathBuf,
-        store: Option<PairingStore>,
+        store: Option<(PairingStore, bool)>,
     ) -> Endpoint {
         let (commands, requests) = mpsc::channel();
         let (send, events) = mpsc::channel();
@@ -1305,7 +1354,7 @@ mod tests {
                 &requests,
                 &updates,
                 &AtomicBool::new(false),
-                store.as_ref(),
+                store.as_ref().map(|(store, auto)| (store, *auto)),
             ) {
                 emit(&updates, Event::Error(format!("{error:#}")));
             }
@@ -1370,9 +1419,82 @@ mod tests {
             let output = base.join("output");
             fs::create_dir_all(&output).unwrap();
             (
-                endpoint_with_store(a, true, output.clone(), left.cloned()),
-                endpoint_with_store(b, false, output, right.cloned()),
+                endpoint_with_store(a, true, output.clone(), left.cloned().map(|s| (s, false))),
+                endpoint_with_store(b, false, output, right.cloned().map(|s| (s, false))),
             )
+        }
+
+        fn cable(
+            base: &Path,
+            a: &PairingStore,
+            b: &PairingStore,
+            auto: [bool; 2],
+        ) -> (Endpoint, Endpoint) {
+            let (left, right) = loopback();
+            let out = base.join("received");
+            fs::create_dir_all(&out).unwrap();
+            (
+                endpoint_with_store(left, true, out.clone(), Some((a.clone(), auto[0]))),
+                endpoint_with_store(right, false, out, Some((b.clone(), auto[1]))),
+            )
+        }
+
+        #[test]
+        fn new_direct_desktops_pair_without_prompts_and_keep_transfers_opt_in() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let a = PairingStore::new(base.join("a"));
+            let b = PairingStore::new(base.join("b"));
+            {
+                let (left, right) = cable(base, &a, &b, [true, true]);
+                known(&left);
+                known(&right);
+                assert!(a.remembered()? && b.remembered()?);
+                let file = base.join("only-if-accepted.txt");
+                fs::write(&file, b"local")?;
+                left.commands.send(Command::Send(vec![file]))?;
+                right.next(|e| matches!(e, Event::Incoming { .. }).then_some(()));
+                right.commands.send(Command::Approve(None))?;
+                right
+                    .next(|e| matches!(e, Event::IncomingClosed { accepted: false }).then_some(()));
+                assert!(!base.join("received/only-if-accepted.txt").exists());
+            }
+            let (left, right) = cable(base, &b, &a, [true, true]);
+            known(&left);
+            known(&right);
+            Ok(())
+        }
+
+        #[test]
+        fn first_cable_is_mutual_and_never_replaces_a_saved_computer() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let a = PairingStore::new(base.join("a"));
+            let b = PairingStore::new(base.join("b"));
+            let c = PairingStore::new(base.join("c"));
+            for auto in [[true, false], [false, true]] {
+                let (left, right) = cable(base, &a, &b, auto);
+                assert_eq!(code(&left, false), code(&right, false));
+                assert!(!a.remembered()? && !b.remembered()?);
+            }
+            {
+                let (left, right) = cable(base, &a, &b, [true, true]);
+                known(&left);
+                known(&right);
+            }
+            for reversed in [false, true] {
+                let (left, right) = if reversed {
+                    cable(base, &c, &a, [true, true])
+                } else {
+                    cable(base, &a, &c, [true, true])
+                };
+                assert_eq!(code(&left, !reversed), code(&right, reversed));
+                assert!(!c.remembered()?);
+            }
+            let (left, right) = cable(base, &a, &b, [true, true]);
+            known(&left);
+            known(&right);
+            Ok(())
         }
 
         fn next(peer: &Endpoint) -> Event {
@@ -1777,7 +1899,7 @@ mod tests {
         control.attach(&receiver)?;
         thread::scope(|scope| -> Result<()> {
             scope.spawn(|| {
-                let result = secure(sender, true, None).and_then(
+                let result = secure(sender, true, None, false).and_then(
                     |Channel {
                          mut stream,
                          protocol,
@@ -1797,7 +1919,7 @@ mod tests {
                 mut stream,
                 protocol,
                 ..
-            } = secure(receiver, false, None)?;
+            } = secure(receiver, false, None, false)?;
             let destination = Destination::open(output)?;
             let received = transfer::receive(
                 &mut stream,

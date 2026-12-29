@@ -261,7 +261,7 @@ pub fn run() -> Result<()> {
     let traffic = if let Some(expected) = args.desktop {
         ensure!(
             expected == format!("{}:{}", mac.port, mac.number),
-            "The connected Mac changed. Pair again."
+            "The connected Mac changed. Reconnect the cable."
         );
         Traffic::Desktop
     } else {

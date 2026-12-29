@@ -248,7 +248,7 @@ fn network_report(result: anyhow::Result<(Vec<Interface>, Vec<String>)>) -> Conn
             ));
             if ready {
                 report.summary = "Cable interface ready for pairing.".into();
-                report.next_steps.push("A ready cable does not confirm peer reachability. Open the app on both computers. Remembered computers reconnect automatically. For a new pairing, choose Pair and compare the codes.".into());
+                report.next_steps.push("A ready cable does not confirm peer reachability. Open the app on both computers. They connect automatically over a direct cable.".into());
             } else if up {
                 report.summary = "Cable connected; an IP address is needed.".into();
                 report.next_steps.push("Configure addresses on the cable adapters on both computers, for example 192.168.77.1/24 and 192.168.77.2/24, with no gateway. Then enter the other computer's cable address.".into());
@@ -747,7 +747,7 @@ mod linux {
                     check(
                         "USB driver support",
                         CheckState::Waiting,
-                        "The built-in driver lacks a match. Pair can start the temporary USB adapter.",
+                        "The built-in driver lacks a match. The app can start the temporary USB adapter.",
                     )
                 }
                 Ok(_) => check(
@@ -818,10 +818,10 @@ mod linux {
                     && mac.drivers.is_empty()
                 {
                     report.summary = format!(
-                        "{} detected. Choose Pair to set up the connection.",
+                        "{} detected. Open the app on both computers.",
                         Transport::usb(&mac.speed).label()
                     );
-                    report.next_steps.push(format!("Pair will check for Thunderbolt first. If this Mac (05ac:{}) needs a USB adapter, approve the usb-ncm request from Ubuntu.", mac.product));
+                    report.next_steps.push(format!("The app checks for Thunderbolt first. If this Mac (05ac:{}) needs a USB adapter, approve the usb-ncm request from Ubuntu.", mac.product));
                     if let Some(adapter) = report
                         .checks
                         .iter_mut()
@@ -898,7 +898,7 @@ mod linux {
             assert!(report.next_steps[0].contains("usb-ncm"));
             assert_eq!(report.detected_usb, Some(Transport::Usb2));
             assert_eq!(report.attachment().as_deref(), Some("usb/3-7:18"));
-            assert!(report.summary.contains("Pair"));
+            assert!(report.summary.contains("Open the app"));
         }
 
         #[test]

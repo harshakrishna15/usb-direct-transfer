@@ -1,4 +1,4 @@
-//! One private local TLS identity and one explicitly approved peer per user.
+//! One private local TLS identity and one pinned peer per user.
 //! Identity is independent of cable type, bus number, address and TLS role.
 use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
@@ -159,7 +159,7 @@ impl PairingStore {
         }
     }
 
-    // Only called after both people confirmed the code and chose to remember.
+    // First use creates a new file. Replacing a saved peer requires both code confirmations.
     pub(crate) fn remember(&self, mut identity: Identity, peer: Fingerprint) -> Result<()> {
         ensure!(
             peer != identity.fingerprint(),

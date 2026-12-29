@@ -2,12 +2,13 @@
 
 Choose files or folders on either computer. The app sends them directly to the other computer over the cable. Both apps use the same **Transfers** screen. No script, Wi-Fi, router or internet connection is required.
 
-## Connect the first time
+## Plug in and connect
 
-1. Open the updated app on both computers. Connect the unlocked Mac directly to Ubuntu with a USB-C data cable or Thunderbolt cable. Allow the accessory if macOS asks.
-2. Choose **Pair** on both computers. Leave **Settings → Manual pairing** on **Automatic**.
-3. If Ubuntu asks to run **usb-ncm**, approve it in the system dialog. Allow local network access on the Mac if prompted.
-4. Compare the codes. Only if they match, leave **Remember this computer and reconnect automatically** checked and select **Codes match** on both screens.
+**Use your own computers for the first connection.** Two fresh installations trust the first compatible computer they meet over the direct cable. There is no code to enter or compare during this first connection.
+
+1. Open the updated app on both computers with **Settings → Manual pairing** set to **Automatic**.
+2. Connect the unlocked Mac directly to Ubuntu with a USB-C data cable or Thunderbolt cable. The apps connect and remember each other automatically. If the cable is already plugged in, just open both apps.
+3. Allow the accessory and local network access on macOS if prompted. For USB 2, Ubuntu may ask you to authorize **usb-ncm** in the system dialog. The app continues automatically.
 
 ## Send either way
 
@@ -18,11 +19,11 @@ Each offer needs approval, even for remembered computers. The app encrypts trans
 
 ## Reconnect and forget
 
-Open both apps and plug in either cable. The apps check the saved computer automatically. Ubuntu may ask for permission to start its temporary USB adapter again. This system prompt is separate from the pairing code.
+Both apps recognize the same partner over USB 2 or Thunderbolt. Each user account remembers one other computer. The app stores its private TLS key, certificate and the fingerprint of the other computer’s certificate in a private file under its application data directory. Keep that file private. On later connections the apps check both certificates before exchanging any file offers.
 
-Each user account remembers one other computer. Both apps must agree to save the pairing. The app stores its private TLS key, certificate and the fingerprint of the other computer’s certificate in a private file under its application data directory. Keep it private. Each connection checks the certificates on both sides before skipping code comparison. Older versions and the command-line tool still require a code each time.
+Choose **Disconnect** to stop. To reconnect, plug the cable in again or choose **Connect** on both computers. To remove the saved pairing, disconnect and open **Settings → Remembered computer → Forget computer**. Forget on both sides to start a fresh automatic pairing.
 
-Choose **Disconnect** to stop. Choose **Pair** to reconnect on the same cable, or unplug it and connect again. To remove the saved pairing, disconnect first, then open **Settings → Remembered computer → Forget computer**. Forgetting on either side requires another code comparison. Replacing a different remembered computer requires explicit approval.
+If either computer already remembers a different identity, the apps require matching codes before accepting the change. Only approve a replacement you intended. An older app, the command-line tool or a manually configured first connection can also require code comparison.
 
 ## What the app detects
 
@@ -34,7 +35,7 @@ The USB 2 path uses the same Apple USB networking method as the standalone scrip
 | Apple USB-C Charge Cable with USB 2 data | Ubuntu identifies the Mac at 480 Mbit/s and displays **USB 2**. macOS identifies its Apple USB network adapter and displays **USB**. |
 | A supported Mac with no active USB driver | Ubuntu waits briefly for Thunderbolt, checks the Mac’s USB interfaces, then asks for permission to create a temporary adapter. |
 | A working native USB adapter or a verified temporary adapter | The app reuses that link. It leaves adapters it did not start alone when you disconnect. |
-| No data link | Pair waits up to two minutes for setup. Choose **Cancel** to stop. A power-only cable cannot provide a connection. |
+| No data link | Connection setup waits up to two minutes once started. Choose **Cancel** to stop. A power-only cable cannot provide a connection. |
 
 The connector shape alone does not determine the link. USB mode requires a Mac exposing Apple USB networking. Ubuntu recognizes Apple product IDs `05ac:1902`, `05ac:1903` and `05ac:1905`. The original USB cable tests used a MacBook Pro with `05ac:1902`. The speed is the negotiated link rate. File transfers include protocol and disk overhead.
 
@@ -62,7 +63,7 @@ open "target/release/USB Direct Transfer.app"
 ## Troubleshooting
 
 - **Settings → Connection diagnostics** shows the interfaces, recent connection changes and available addresses. `target/release/usb-transfer doctor` provides a read-only report. Neither starts a helper.
-- If a USB permission prompt is dismissed, choose **Pair** to try again. If another transfer script is using the cable, finish that transfer and stop its helper before pairing.
+- If a USB permission prompt is dismissed, choose **Connect** to try again. If another transfer script is using the cable, finish that transfer and stop its helper before pairing.
 - If discovery stalls, check the firewall on the cable interface. Discovery uses UDP 48394 and pairing uses TCP 48393. The temporary adapter carries only link-local IPv6 neighbor discovery, echo tests and the app’s discovery and session traffic.
 - Use **Settings → Manual pairing** only to pin an existing adapter or enter a peer address. **Reset to automatic** restores automatic cable setup.
 - The terminal app supports the same encrypted pairing with `target/release/usb-transfer pair --to "$HOME/Downloads"` on each computer. The separate Python file script uses a different, unencrypted protocol.
@@ -71,4 +72,4 @@ open "target/release/USB Direct Transfer.app"
 
 Run `cargo test --locked --release --all-features` for the app and USB helper tests. To include the separate large-file test, run `cargo test --locked --release --lib encrypted_loopback_transfers_a_file_larger_than_four_gib -- --ignored`.
 
-For a hardware check, start with the Apple charging cable and no helper running. Pair, remember the computers and send a small test folder in each direction. Verify that the temporary adapter disappears after disconnect. Switch to Thunderbolt, then back to USB 2. Each cable should reconnect without another code. Check that Thunderbolt skips USB authorization and that forgetting either computer restores code comparison.
+For a hardware check, start with the Apple charging cable and no helper running. With both apps open, check that pairing starts automatically and send a small test folder in each direction. Verify that the temporary adapter disappears after disconnect. Switch to Thunderbolt, then back to USB 2. Each cable should reconnect automatically. Check that Thunderbolt skips USB authorization and that forgetting only one side restores code comparison.

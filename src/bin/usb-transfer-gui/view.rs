@@ -272,7 +272,14 @@ impl Desktop {
                     height,
                     204.0 + caption.size().y - ui.text_style_height(&TextStyle::Body),
                 ));
-                heading(ui, "Compare the pairing code");
+                heading(
+                    ui,
+                    if self.replacing {
+                        "Different computer detected"
+                    } else {
+                        "Compare the pairing code"
+                    },
+                );
                 ui.label(caption);
                 ui.add_space(12.0);
                 ui.add(
@@ -327,21 +334,21 @@ impl Desktop {
             .map_or("the cable", |kind| kind.label());
         let title_text;
         let (title, action) = match self.pairing {
-            Pairing::Idle if manual => ("Manual pairing", Some("Pair")),
+            Pairing::Idle if manual => ("Manual pairing", Some("Connect")),
             Pairing::Idle
                 if let Some(adapter) = self.connection.as_ref().and_then(|r| r.preferred()) =>
             {
                 title_text = format!("{} connected", adapter.transport.label());
-                (title_text.as_str(), Some("Pair"))
+                (title_text.as_str(), Some("Connect"))
             }
             Pairing::Idle
                 if let Some(usb) = self.connection.as_ref().and_then(|r| r.detected_usb) =>
             {
                 title_text = format!("{} detected", usb.label());
-                (title_text.as_str(), Some("Pair"))
+                (title_text.as_str(), Some("Connect"))
             }
-            Pairing::Idle if self.connection.is_none() => ("Checking the cable…", Some("Pair")),
-            Pairing::Idle => ("Connect a data cable", Some("Pair")),
+            Pairing::Idle if self.connection.is_none() => ("Checking the cable…", None),
+            Pairing::Idle => ("Waiting for a cable", None),
             Pairing::Preparing(ref state) => {
                 title_text = state.to_string();
                 (title_text.as_str(), Some("Cancel"))
@@ -351,7 +358,7 @@ impl Desktop {
                 ("Still waiting for the other computer", Some("Cancel"))
             }
             Pairing::Searching(_) => {
-                title_text = format!("Looking for a peer over {active}…");
+                title_text = format!("Connecting over {active}…");
                 (title_text.as_str(), Some("Cancel"))
             }
             Pairing::WaitingForConfirmation => ("Confirm on the other computer", Some("Cancel")),
@@ -512,7 +519,7 @@ impl Desktop {
                     self.send(self.last_sent.clone());
                 }
                 if !paired {
-                    ui.weak("Pair again to retry.");
+                    ui.weak("Reconnect to retry.");
                 }
             });
         }
@@ -543,41 +550,26 @@ impl Desktop {
                 "Waiting for a cable".into(),
                 "Connect the computers directly with a USB data or Thunderbolt cable.".into(),
             ),
-            Pairing::Searching(_) | Pairing::PortBusy if self.remembered => (
+            Pairing::Searching(_) | Pairing::PortBusy => (
                 format!("Connecting to {OTHER_COMPUTER}"),
                 "Keep USB Direct Transfer open on both computers.".into(),
-            ),
-            Pairing::Searching(_) | Pairing::PortBusy => (
-                "Pair the computers".into(),
-                "Choose Pair in the app on the other computer.".into(),
             ),
             Pairing::WaitingForConfirmation => (
                 "Waiting for confirmation".into(),
                 "Confirm the matching code on the other computer.".into(),
             ),
             Pairing::Disconnecting => ("Disconnecting…".into(), String::new()),
-            _ if self
-                .connection
-                .as_ref()
-                .is_some_and(|r| r.attachment().is_some()) =>
-            {
-                (
-                    send,
-                    if self.remembered {
-                        "Choose Pair to reconnect using this cable."
-                    } else {
-                        "Choose Pair on both computers and compare the codes once."
-                    }
-                    .into(),
-                )
-            }
+            _ if self.connection.as_ref().is_some_and(|r| r.attachment().is_some()) => (
+                send,
+                "Choose Connect to use this cable again.".into(),
+            ),
             _ if self.remembered => (
                 send,
-                "Open the app on both computers and connect the cable.".into(),
+                "Open the app on both computers and plug in the cable to reconnect.".into(),
             ),
             _ => (
                 send,
-                "Connect the cable and choose Pair on both computers the first time.".into(),
+                "Open the app on both computers. The first computer you connect by cable will be remembered.".into(),
             ),
         }
     }
@@ -707,7 +699,7 @@ impl Desktop {
                         self.detail = Some(Detail::TransferResult);
                     }
                 } else if !matches!(self.pairing, Pairing::Paired) {
-                    ui.weak("Pair again to retry. The receiver rechecks any saved data.");
+                    ui.weak("Reconnect to retry. The receiver rechecks any saved data.");
                 }
                 dismiss
             })
@@ -780,6 +772,10 @@ impl Desktop {
                 ui.label(
                     if error.starts_with("No ready direct USB or Thunderbolt interface") {
                         "Reconnect the cable, then check Connection diagnostics in Settings."
+                    } else if error
+                        .starts_with("Cable session ended or the peer stopped responding")
+                    {
+                        "The cable connection ended. Reconnect the cable and keep both apps open."
                     } else {
                         error
                     },
@@ -868,7 +864,7 @@ impl Desktop {
                                 if self.session.is_some() {
                                     ui.weak("Disconnect first to forget this computer.");
                                 } else {
-                                    ui.weak("After forgetting, compare codes again to reconnect.");
+                                    ui.weak("Forget on both computers to start a new automatic pairing.");
                                     if ui.button("Forget computer").clicked() {
                                         self.forget_computer();
                                     }
@@ -1060,7 +1056,7 @@ impl Desktop {
                         nonempty(&self.peer_text).is_some(),
                         egui::Button::new("Test connection"),
                     )
-                    .on_hover_text("Choose Pair on the other computer before testing.")
+                    .on_hover_text("Open the app on the other computer before testing.")
                     .clicked()
                 {
                     self.check_peer(ui.ctx());
@@ -1092,7 +1088,7 @@ impl Desktop {
                         ui.visuals().error_fg_color,
                         "Couldn’t reach the other computer.",
                     );
-                    ui.label("Choose Pair on the other computer and check its cable address.");
+                    ui.label("Open the app on the other computer and check its cable address.");
                     ui.weak(error);
                 }
             }

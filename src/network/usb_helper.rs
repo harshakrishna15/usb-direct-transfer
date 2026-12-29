@@ -99,11 +99,11 @@ impl Helper {
             return Ok(());
         };
         match exit.code() {
-            Some(126) => bail!("USB access was canceled. Choose Pair to try again."),
+            Some(126) => bail!("USB access was canceled. Choose Connect to try again."),
             Some(127) => bail!(
-                "Ubuntu could not authorize USB access. Use a desktop session with a polkit authentication agent, then choose Pair again."
+                "Ubuntu could not authorize USB access. Use a desktop session with a polkit authentication agent, then choose Connect to try again."
             ),
-            Some(0) => bail!("The USB cable disconnected. Reconnect and choose Pair again."),
+            Some(0) => bail!("The USB cable disconnected. Plug it in again to reconnect."),
             _ => {
                 let mut detail = String::new();
                 if let Some(stderr) = child.stderr.take() {

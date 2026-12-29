@@ -56,12 +56,7 @@ impl Setup {
     fn step(&mut self, snapshot: &Scan, options: &Options, _now: Instant) -> Result<Step> {
         let selected = select(snapshot, options);
         // Explicit interface and IP constraints must never be silently changed.
-        if options
-            .interface
-            .as_ref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || options.peer.as_ref().is_some_and(|s| !s.trim().is_empty())
-        {
+        if !options.automatic() {
             return selected.map(Step::Ready);
         }
 
@@ -77,7 +72,7 @@ impl Setup {
                 helper.check()?;
                 ensure!(
                     matches!(snapshot.usb.as_slice(), [mac] if mac.key == helper.key),
-                    "The USB connection changed during setup. Choose Pair again."
+                    "The USB connection changed during setup. Choose Connect to try again."
                 );
                 if let Ok(mut selected) = selected {
                     selected.helper = self.helper.take();
@@ -157,7 +152,7 @@ pub(super) fn prepare(
         };
         ensure!(
             started.elapsed() < SETUP_TIMEOUT,
-            "The cable did not become ready. Check Connection diagnostics and choose Pair again."
+            "The cable did not become ready. Check Connection diagnostics and choose Connect to try again."
         );
         if previous.as_ref() != Some(&state) {
             status(ConnectStatus::Link(state.clone()));

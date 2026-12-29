@@ -377,9 +377,8 @@ impl Desktop {
 
     fn update_background(&mut self, ctx: &egui::Context) {
         while let Ok(report) = self.connection_watch.updates.try_recv() {
-            let automatic = self.remembered
-                && self.interface_text.trim().is_empty()
-                && self.peer_text.trim().is_empty();
+            let automatic =
+                self.store.is_some() && self.storage_error.is_none() && self.options().automatic();
             let connect =
                 self.reconnect
                     .observe(report.attachment(), automatic, self.session.is_none());
@@ -488,7 +487,7 @@ impl Desktop {
             .as_ref()
             .is_some_and(|session| session.commands.send(command).is_ok());
         if !sent {
-            self.error = Some("The session ended. Pair again to continue.".into());
+            self.error = Some("The session ended. Reconnect to continue.".into());
         }
         sent
     }
@@ -817,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_explicitly_selected_links_do_not_auto_start() {
+    fn disabled_or_busy_pairing_does_not_auto_start() {
         let mut reconnect = Reconnect::default();
         let link = || Some("usb/3-4:15".to_string());
         assert!(!reconnect.observe(link(), false, true));

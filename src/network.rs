@@ -82,6 +82,15 @@ pub struct Options {
     pub peer: Option<String>,
 }
 
+impl Options {
+    pub fn automatic(&self) -> bool {
+        [self.interface.as_deref(), self.peer.as_deref()]
+            .into_iter()
+            .flatten()
+            .all(|s| s.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Thunderbolt,
@@ -803,7 +812,7 @@ fn find_peer(
                     && endpoints
                         .iter()
                         .any(|endpoint| cable.addresses.contains(&endpoint.address))),
-                "The cable changed while pairing. Reconnect and choose Pair again."
+                "The cable changed during setup. Reconnect the cable to try again."
             );
         }
         for endpoint in &mut endpoints {
