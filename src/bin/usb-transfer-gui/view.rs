@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, TextStyle, Ui, vec2,
 };
 use std::time::{Duration, Instant};
-use usb_direct_transfer::{CheckState, ConnectionReport, PreparationProgress};
+use usb_direct_transfer::{CheckState, ConnectionReport, LinkStatus, PreparationProgress};
 
 const BLUE: Color32 = Color32::from_rgb(39, 85, 207);
 const CONTENT_WIDTH: f32 = 640.0;
@@ -150,7 +150,7 @@ impl Desktop {
         let cable_ready = self
             .connection
             .as_ref()
-            .is_some_and(|report| report.interfaces.iter().any(|interface| interface.ready));
+            .is_some_and(|report| report.preferred().is_some());
         if !comparing {
             egui::TopBottomPanel::top("connection")
                 .show_separator_line(false)
@@ -306,19 +306,46 @@ impl Desktop {
             ui.ctx().request_repaint_after(delay);
         }
         let manual = !self.peer_text.trim().is_empty() || !self.interface_text.trim().is_empty();
+        let active = self
+            .active_transport
+            .map_or("the cable", |kind| kind.label());
+        let title_text;
         let (title, action) = match self.pairing {
             Pairing::Idle if manual => ("Manual pairing", Some("Pair")),
-            Pairing::Idle if cable_ready => ("Cable connected", Some("Pair")),
+            Pairing::Idle
+                if let Some(adapter) = self.connection.as_ref().and_then(|r| r.preferred()) =>
+            {
+                title_text = format!("{} connected", adapter.transport.label());
+                (title_text.as_str(), Some("Pair"))
+            }
+            Pairing::Idle
+                if let Some(usb) = self.connection.as_ref().and_then(|r| r.detected_usb) =>
+            {
+                title_text = format!("{} detected", usb.label());
+                (title_text.as_str(), Some("Pair"))
+            }
             Pairing::Idle if self.connection.is_none() => ("Checking the cable…", Some("Pair")),
             Pairing::Idle => ("Connect a data cable", Some("Pair")),
+            Pairing::Preparing(ref state) => {
+                title_text = state.to_string();
+                (title_text.as_str(), Some("Cancel"))
+            }
             Pairing::PortBusy => ("Pairing port in use", Some("Cancel")),
             Pairing::Searching(started) if started.elapsed() >= PAIRING_HINT_DELAY => {
                 ("Still waiting for the other computer", Some("Cancel"))
             }
-            Pairing::Searching(_) => ("Looking for the other computer…", Some("Cancel")),
+            Pairing::Searching(_) => {
+                title_text = format!("Looking for a peer over {active}…");
+                (title_text.as_str(), Some("Cancel"))
+            }
             Pairing::WaitingForConfirmation => ("Confirm on the other computer", Some("Cancel")),
-            Pairing::Paired if self.sending || self.receiving => ("Paired over the cable", None),
-            Pairing::Paired => ("Paired over the cable", Some("Disconnect")),
+            Pairing::Paired => {
+                title_text = format!("Paired over {active}");
+                (
+                    title_text.as_str(),
+                    (!self.sending && !self.receiving).then_some("Disconnect"),
+                )
+            }
             Pairing::Disconnecting => ("Disconnecting…", None),
             Pairing::Compare(_) => return,
         };
@@ -488,6 +515,18 @@ impl Desktop {
             return;
         }
         let (title, detail) = match self.pairing {
+            Pairing::Preparing(LinkStatus::Authorizing) => (
+                "Allow USB access",
+                "Approve usb-ncm in the Ubuntu prompt. Pairing will continue automatically.",
+            ),
+            Pairing::Preparing(LinkStatus::Checking | LinkStatus::Starting) => (
+                "Setting up the cable",
+                "Keep the Mac awake and unlocked while the connection starts.",
+            ),
+            Pairing::Preparing(_) => (
+                "Waiting for a cable",
+                "Connect the computers directly. Pairing will start when the link is ready.",
+            ),
             Pairing::Paired => (
                 "Ready to receive",
                 "Send files from the other computer. They’ll appear here for your approval.",
@@ -509,9 +548,19 @@ impl Desktop {
                 "Confirm the matching code on the other computer.",
             ),
             _ if cable_ready => ("Pair to receive", "Choose Pair on both computers."),
+            _ if self
+                .connection
+                .as_ref()
+                .is_some_and(|r| r.detected_usb.is_some()) =>
+            {
+                (
+                    "Pair to receive",
+                    "Choose Pair on both computers. Ubuntu may ask for permission to set up USB.",
+                )
+            }
             _ => (
                 "Pair to receive",
-                "Connect a data cable, then choose Pair on both computers.",
+                "Connect a USB or Thunderbolt cable, then choose Pair on both computers.",
             ),
         };
         let message_height = (idle_height - 48.0).max(0.0);

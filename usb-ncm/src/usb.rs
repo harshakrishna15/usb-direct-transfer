@@ -1,6 +1,7 @@
 //! Synchronous Linux usbfs requests. No driver detach, reset, configuration
 //! switch, vendor commands or raw filesystem access to the Mac.
 use super::ntb::Format;
+use crate::wire::MAC_USB_PRODUCT_IDS;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
@@ -10,7 +11,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-const MAC_USB_PRODUCT_IDS: [&str; 3] = ["1902", "1903", "1905"];
 const USB: u32 = b'U' as u32;
 
 pub fn removed(error: &io::Error) -> bool {

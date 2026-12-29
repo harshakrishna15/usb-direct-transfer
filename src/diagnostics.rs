@@ -1,4 +1,4 @@
-use crate::Interface;
+use crate::{Interface, Transport};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
@@ -34,6 +34,8 @@ pub struct ConnectionReport {
     pub checks: Vec<ConnectionCheck>,
     pub next_steps: Vec<String>,
     pub interfaces: Vec<Interface>,
+    /// One supported Mac is visible over USB, even if its adapter is not up yet.
+    pub detected_usb: Option<Transport>,
     pub details: Vec<String>,
     pub activity: Vec<String>,
     observations: BTreeMap<String, String>,
@@ -41,6 +43,13 @@ pub struct ConnectionReport {
 }
 
 impl ConnectionReport {
+    pub fn preferred(&self) -> Option<&Interface> {
+        self.interfaces
+            .iter()
+            .filter(|adapter| adapter.ready)
+            .min_by_key(|adapter| adapter.transport != Transport::Thunderbolt)
+    }
+
     pub fn text(&self) -> String {
         let mut lines = vec![
             "USB Direct Transfer — connection report".into(),
@@ -155,6 +164,7 @@ fn network_report(result: anyhow::Result<(Vec<Interface>, Vec<String>)>) -> Conn
         checks: Vec::new(),
         next_steps: Vec::new(),
         interfaces: Vec::new(),
+        detected_usb: None,
         details: Vec::new(),
         activity: Vec::new(),
         observations: BTreeMap::new(),
@@ -628,6 +638,9 @@ mod linux {
                 .insert(format!("usb/{}", device.port), device.description());
         }
         let macs: Vec<_> = devices.iter().filter(|device| device.is_mac()).collect();
+        if let [mac] = macs.as_slice() {
+            report.detected_usb = Some(Transport::usb(&mac.speed));
+        }
         let transport = !macs.is_empty() || !peers.is_empty() || !report.interfaces.is_empty();
         let hardware = if !macs.is_empty() {
             macs.iter()
@@ -673,7 +686,7 @@ mod linux {
         let userspace = report
             .interfaces
             .iter()
-            .any(|interface| interface.status.starts_with("USB · usb-ncm "));
+            .any(|interface| interface.status.contains("· usb-ncm "));
         match aliases {
             _ if userspace => report.details.push("The usb-ncm helper is handling this USB link. It does not require a kernel driver update.".into()),
             Ok(_) if !missing.is_empty() => report.details.push(format!("Installed cdc_ncm has no explicit Mac match for: {}. This check concerns driver binding after USB detection.", missing.iter().map(|id| format!("05ac:{id}")).collect::<Vec<_>>().join(", "))),
@@ -683,7 +696,16 @@ mod linux {
         let bound = macs
             .iter()
             .any(|mac| mac.drivers.iter().any(|driver| driver == "cdc_ncm"));
-        let driver_check = if userspace {
+        let driver_check = if report
+            .preferred()
+            .is_some_and(|i| i.transport == Transport::Thunderbolt)
+        {
+            check(
+                "USB driver support",
+                CheckState::Ready,
+                "Thunderbolt/USB4 is ready. USB setup is unnecessary.",
+            )
+        } else if userspace {
             check(
                 "USB driver support",
                 CheckState::Ready,
@@ -693,7 +715,7 @@ mod linux {
             || report
                 .interfaces
                 .iter()
-                .any(|interface| interface.status.starts_with("USB ·"))
+                .any(|interface| interface.transport != Transport::Thunderbolt)
         {
             check(
                 "USB driver support",
@@ -709,8 +731,8 @@ mod linux {
                 {
                     check(
                         "USB driver support",
-                        CheckState::Blocked,
-                        "The installed cdc_ncm driver lacks an explicit match for the detected Mac.",
+                        CheckState::Waiting,
+                        "The built-in driver lacks a match. Pair can start the temporary USB adapter.",
                     )
                 }
                 Ok(_) => check(
@@ -777,11 +799,26 @@ mod linux {
                     adapter.detail = "The computer is detected, but no supported cable network adapter appeared.".into();
                 }
                 report.next_steps.clear();
-                if let Some(mac) = macs
-                    .iter()
-                    .find(|mac| missing.contains(&mac.product.as_str()))
+                if let [mac] = macs.as_slice()
+                    && mac.drivers.is_empty()
                 {
-                    report.next_steps.push(format!("The installed cdc_ncm driver lacks a match for this Mac (05ac:{}). Try the temporary usb-ncm helper on Linux, a distribution kernel with Mac support, or the Ubuntu module backport.", mac.product));
+                    report.summary = format!(
+                        "{} detected. Choose Pair to set up the connection.",
+                        Transport::usb(&mac.speed).label()
+                    );
+                    report.next_steps.push(format!("Pair will check for Thunderbolt first. If this Mac (05ac:{}) needs a USB adapter, approve the usb-ncm request from Ubuntu.", mac.product));
+                    if let Some(adapter) = report
+                        .checks
+                        .iter_mut()
+                        .find(|check| check.name == "Network adapter")
+                    {
+                        adapter.state = CheckState::Waiting;
+                        adapter.detail = "Waiting for automatic cable setup.".into();
+                    }
+                } else if macs.len() > 1 {
+                    report
+                        .next_steps
+                        .push("Connect one Mac at a time for automatic USB setup.".into());
                 } else if !macs.is_empty() {
                     report.next_steps.push("Inspect the kernel history for cdc_ncm binding errors. If driver support is unknown, check modinfo -F alias cdc_ncm; an explicit Mac entry must use Apple's private-interface handling.".into());
                 } else {
@@ -834,7 +871,7 @@ mod linux {
         }
 
         #[test]
-        fn an_enumerated_mac_with_a_missing_alias_gets_the_driver_fix() {
+        fn an_enumerated_mac_with_a_missing_alias_can_use_automatic_setup() {
             let report = diagnose(
                 Ok(vec![usb("1902")]),
                 &[],
@@ -843,7 +880,9 @@ mod linux {
             );
             assert_eq!(report.checks[0].state, CheckState::Ready);
             assert!(report.next_steps[0].contains("05ac:1902"));
-            assert!(report.next_steps[0].contains("backport"));
+            assert!(report.next_steps[0].contains("usb-ncm"));
+            assert_eq!(report.detected_usb, Some(Transport::Usb2));
+            assert!(report.summary.contains("Pair"));
         }
 
         #[test]
@@ -852,8 +891,9 @@ mod linux {
             mac.drivers.push("usbfs".into());
             let tap = Interface {
                 name: "udtusb0".into(),
+                transport: Transport::Usb2,
                 address: "fe80::6".into(),
-                status: "USB · usb-ncm 05ac:1902 · interface ready".into(),
+                status: "USB 2 · usb-ncm 05ac:1902 · interface ready".into(),
                 up: true,
                 ready: true,
             };
@@ -973,6 +1013,7 @@ mod tests {
     fn adapter(up: bool, ready: bool) -> Interface {
         Interface {
             name: "enx-mac".into(),
+            transport: Transport::Usb,
             address: if ready {
                 "fe80::1".into()
             } else {

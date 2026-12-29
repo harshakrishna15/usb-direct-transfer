@@ -5,6 +5,8 @@
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod ntb;
+#[cfg(any(target_os = "linux", test))]
+mod wire;
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
@@ -13,6 +15,6 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("Run usb-ncm on Ubuntu. The Mac only needs Terminal.");
+    eprintln!("Run usb-ncm on Ubuntu. The Mac uses its built-in networking.");
     std::process::exit(1);
 }

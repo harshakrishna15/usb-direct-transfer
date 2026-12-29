@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "usb-ncm/src/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/package-macos.sh"

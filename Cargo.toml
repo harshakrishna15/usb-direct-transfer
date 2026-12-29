@@ -13,6 +13,12 @@ name = "usb-transfer-gui"
 path = "src/bin/usb-transfer-gui.rs"
 required-features = ["gui"]
 
+# Build the same small helper as scripts/usb-link.sh next to the desktop app.
+# Keep its own manifest so the standalone scripts need no GUI dependencies.
+[[bin]]
+name = "usb-ncm"
+path = "usb-ncm/src/main.rs"
+
 [features]
 gui = ["dep:eframe", "dep:indexmap", "dep:rfd", "dep:winit", "dep:x11rb"]
 

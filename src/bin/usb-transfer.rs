@@ -224,6 +224,7 @@ fn interactive(options: Options, to: &Path) -> Result<()> {
                     in_progress = false;
                 }
                 match event {
+                    Event::Link(link) => println!("{link}"),
                     Event::Status(status) | Event::PairingPortBusy(status) => println!("{status}"),
                     Event::PairCode(code) => {
                         println!("Pairing code: {code}");

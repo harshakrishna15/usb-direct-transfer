@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use indexmap::IndexSet;
 use usb_direct_transfer::{
-    Command, ConnectionMonitor, ConnectionReport, Event, Options, Pending, PreparationProgress,
-    Session, Summary, discard, pending, probe_peer, start_with_notify,
+    Command, ConnectionMonitor, ConnectionReport, Event, LinkStatus, Options, Pending,
+    PreparationProgress, Session, Summary, Transport, discard, pending, probe_peer,
+    start_with_notify,
 };
 
 #[path = "usb-transfer-gui/picker.rs"]
@@ -178,6 +179,7 @@ enum Page {
 
 enum Pairing {
     Idle,
+    Preparing(LinkStatus),
     PortBusy,
     Searching(Instant),
     Compare(String),
@@ -193,6 +195,7 @@ struct Desktop {
     interface_text: String,
     peer_text: String,
     session_detail: Option<String>,
+    active_transport: Option<Transport>,
     error: Option<String>,
     destination: Option<PathBuf>,
     queued: IndexSet<PathBuf>,
@@ -234,6 +237,7 @@ impl Desktop {
             interface_text: String::new(),
             peer_text: String::new(),
             session_detail: None,
+            active_transport: None,
             error: None,
             destination: context
                 .storage
@@ -409,12 +413,14 @@ impl Desktop {
         ));
         self.error = None;
         self.session_detail = None;
-        self.pairing = Pairing::Searching(Instant::now());
+        self.active_transport = None;
+        self.pairing = Pairing::Preparing(LinkStatus::Waiting);
     }
 
     fn disconnect(&mut self, ctx: &egui::Context) {
         self.session.take();
         self.pairing = Pairing::Idle;
+        self.active_transport = None;
         self.incoming = None;
         self.sending = false;
         self.receiving = false;
@@ -494,6 +500,17 @@ impl Desktop {
                 }
             };
             match event {
+                Event::Link(link) => {
+                    if !matches!(self.pairing, Pairing::Disconnecting) {
+                        self.session_detail = Some(link.to_string());
+                        if let LinkStatus::Using(transport, _) = link {
+                            self.active_transport = Some(transport);
+                            self.pairing = Pairing::Searching(Instant::now());
+                        } else {
+                            self.pairing = Pairing::Preparing(link);
+                        }
+                    }
+                }
                 Event::Status(status) => {
                     self.session_detail = Some(status);
                     if matches!(self.pairing, Pairing::PortBusy) {

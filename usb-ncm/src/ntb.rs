@@ -1,9 +1,7 @@
 //! USB CDC NCM 1.0, §§3.2–3.3 and 6.2.1. Only the 16-bit, no-CRC format
 //! negotiated by the host is accepted. All integers on the wire are LE.
+use crate::wire::{BENCH_DISCOVERY, DISCOVERY, DISCOVERY_PORT, DISCOVERY_V6, SESSION_PORT};
 use anyhow::{Result, ensure};
-
-// Must match PORT in scripts/usb-text.py.
-const TEXT_PORT: u16 = 48393;
 pub const MAX_FRAME: usize = 1514;
 
 pub struct Format {
@@ -191,9 +189,15 @@ pub enum Direction {
     FromMac,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Traffic {
+    File,
+    Desktop,
+}
+
 // Keep the temporary adapter link-local. Do not forward router advertisements,
 // external traffic or unrelated services between the machines.
-pub fn permitted(frame: &[u8], direction: Direction) -> bool {
+pub fn permitted(frame: &[u8], direction: Direction, traffic: Traffic) -> bool {
     if !(55..=MAX_FRAME).contains(&frame.len())
         || frame[12..14] != [0x86, 0xdd]
         || frame[14] >> 4 != 6
@@ -224,18 +228,30 @@ pub fn permitted(frame: &[u8], direction: Direction) -> bool {
     let port = |i| u16::from_be_bytes([body[i], body[i + 1]]);
     match frame[20] {
         58 => size >= 8 && matches!(body[0], 128 | 129),
-        // Only open a connection to the Mac's netcat listener. Replies travel
-        // from that port to the initiating machine's ephemeral port.
+        // Only the two 24-byte discovery messages, sent to our link-scoped
+        // group with a hop limit of one. No unicast UDP or other multicast.
+        17 if traffic == Traffic::Desktop => {
+            size == 32
+                && frame[21] == 1
+                && to == DISCOVERY_V6.octets()
+                && port(0) >= 1024
+                && port(2) == DISCOVERY_PORT
+                && port(4) == 32
+                && (&body[8..16] == DISCOVERY || &body[8..16] == BENCH_DISCOVERY)
+        }
         6 if !multicast && size >= 20 => {
             let header_len = (body[12] >> 4) as usize * 4;
             if !(20..=size).contains(&header_len) {
                 return false;
             }
-            match direction {
-                Direction::ToMac => port(2) == TEXT_PORT && port(0) >= 1024,
-                Direction::FromMac => {
-                    port(0) == TEXT_PORT && port(2) >= 1024 && body[13] & 0x12 != 0x02
-                }
+            // Either desktop can win discovery and initiate TCP. Standalone
+            // file transfers still only allow Ubuntu to open the connection.
+            let request = port(2) == SESSION_PORT && port(0) >= 1024;
+            let reply = port(0) == SESSION_PORT && port(2) >= 1024 && body[13] & 0x12 != 0x02;
+            match (traffic, direction) {
+                (Traffic::Desktop, _) => request || reply,
+                (Traffic::File, Direction::ToMac) => request,
+                (Traffic::File, Direction::FromMac) => reply,
             }
         }
         _ => false,
@@ -246,6 +262,33 @@ pub fn permitted(frame: &[u8], direction: Direction) -> bool {
 mod tests {
     use super::*;
     use Direction::{FromMac, ToMac};
+
+    fn permitted(packet: &[u8], direction: Direction) -> bool {
+        super::permitted(packet, direction, Traffic::File)
+    }
+
+    #[test]
+    fn desktop_discovery_requires_the_exact_group_port_hops_and_message() {
+        let mut frame = [0u8; 86];
+        frame[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
+        frame[19..24].copy_from_slice(&[32, 17, 1, 0xfe, 0x80]);
+        frame[38..54].copy_from_slice(&DISCOVERY_V6.octets());
+        frame[54..56].copy_from_slice(&50100u16.to_be_bytes());
+        frame[56..58].copy_from_slice(&DISCOVERY_PORT.to_be_bytes());
+        frame[59] = 32;
+        for direction in [FromMac, ToMac] {
+            for magic in [DISCOVERY, BENCH_DISCOVERY] {
+                frame[62..70].copy_from_slice(magic);
+                assert!(super::permitted(&frame, direction, Traffic::Desktop));
+                assert!(!permitted(&frame, direction));
+                for offset in [19, 21, 22, 39, 53, 57, 59, 63] {
+                    let mut invalid = frame;
+                    invalid[offset] ^= 1;
+                    assert!(!super::permitted(&invalid, direction, Traffic::Desktop));
+                }
+            }
+        }
+    }
 
     fn params() -> [u8; 28] {
         [
@@ -351,12 +394,19 @@ mod tests {
         packet[67] = 2;
         assert!(permitted(&packet, ToMac));
         assert!(!permitted(&packet, FromMac));
+        assert!(super::permitted(&packet, FromMac, Traffic::Desktop));
+        assert!(super::permitted(&packet, ToMac, Traffic::Desktop));
         packet[54..56].copy_from_slice(&48393u16.to_be_bytes());
         packet[56..58].copy_from_slice(&49123u16.to_be_bytes());
         assert!(!permitted(&packet, FromMac));
+        assert!(!super::permitted(&packet, FromMac, Traffic::Desktop));
         packet[67] = 0x12;
         assert!(permitted(&packet, FromMac));
         assert!(!permitted(&packet, ToMac));
+        assert!(super::permitted(&packet, ToMac, Traffic::Desktop));
+        packet[56..58].copy_from_slice(&22u16.to_be_bytes());
+        assert!(!super::permitted(&packet, FromMac, Traffic::Desktop));
+        packet[56..58].copy_from_slice(&49123u16.to_be_bytes());
         packet[66] = 0x60;
         assert!(!permitted(&packet, FromMac));
         packet[66] = 0x50;

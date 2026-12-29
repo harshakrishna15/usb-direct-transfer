@@ -47,6 +47,7 @@ pub enum PreparationProgress {
 
 #[derive(Debug)]
 pub enum Event {
+    Link(network::LinkStatus),
     Status(String),
     PairingPortBusy(String),
     PairCode(String),
@@ -146,9 +147,10 @@ pub fn start_with_notify(
     let worker_control = Arc::clone(&control);
     thread::spawn(move || {
         let result = (|| {
-            let (stream, client) =
+            let (stream, client, _link) =
                 network::connect(&options, &worker_control.cancelled, |status| {
                     let event = match status {
+                        network::ConnectStatus::Link(link) => Event::Link(link),
                         network::ConnectStatus::Detail(message) => Event::Status(message),
                         network::ConnectStatus::PortBusy(message) => {
                             Event::PairingPortBusy(message)
@@ -157,7 +159,6 @@ pub fn start_with_notify(
                     emit(&updates, event);
                 })?;
             worker_control.attach(&stream)?;
-            let _link = network::watch(&stream)?;
             run(
                 stream,
                 client,
@@ -482,7 +483,7 @@ fn read_frame(stream: &mut impl Read) -> Result<Frame> {
     );
     let mut payload = vec![0; size];
     stream.read_exact(&mut payload)?;
-    Ok(serde_json::from_slice(&payload).context("Invalid transfer frame")?)
+    serde_json::from_slice(&payload).context("Invalid transfer frame")
 }
 
 fn progress(updates: &Updates, receiving: bool) -> impl FnMut(u64, u64) + '_ {

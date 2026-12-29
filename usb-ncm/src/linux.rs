@@ -1,4 +1,4 @@
-use crate::ntb::{self, Format};
+use crate::ntb::{self, Format, Traffic};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use std::{
@@ -27,6 +27,9 @@ struct Args {
     /// Use the second NCM pair (interface 2) instead of the first (0).
     #[arg(long)]
     second: bool,
+    /// App-managed session. Match this port and device number and stop on stdin EOF.
+    #[arg(long, value_name = "PORT:NUMBER", conflicts_with = "second")]
+    desktop: Option<String>,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -40,6 +43,20 @@ fn check_call(status: i32) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+// pkexec preserves stdin. The app owns the only write end of this pipe.
+// Closing it works after the UID change and even if the app crashes. Never
+// claim a device if the user canceled while the approval dialog was open.
+fn owner_disconnected(fd: libc::c_int) -> io::Result<bool> {
+    let mut owner = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized descriptor, borrowed only for this call.
+    check_call(unsafe { libc::poll(&mut owner, 1, 0) })?;
+    Ok(owner.revents != 0)
 }
 
 fn adapter(mac: &Mac, address: &str) -> Result<(File, String)> {
@@ -98,6 +115,7 @@ fn transmit(
     packet: usize,
     sent: &AtomicU64,
     stopping: &AtomicBool,
+    traffic: Traffic,
 ) -> Result<()> {
     let mut buf = vec![0; format.tx_size];
     let mut sequence = 0u16;
@@ -118,7 +136,7 @@ fn transmit(
         }
         ensure!(poll.revents & libc::POLLIN != 0, "TAP adapter closed");
         let size = format.encode(&mut buf, sequence, packet, |frame| match tap.read(frame) {
-            Ok(n) if ntb::permitted(&frame[..n], ntb::Direction::ToMac) => Ok(n),
+            Ok(n) if ntb::permitted(&frame[..n], ntb::Direction::ToMac, traffic) => Ok(n),
             Ok(_) => Ok(0),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
             Err(e) => Err(e),
@@ -142,6 +160,7 @@ fn receive(
     sent: &AtomicU64,
     seconds: Option<u64>,
     stopping: &AtomicBool,
+    traffic: Traffic,
 ) -> Result<(u64, u64)> {
     let mut buf = vec![0; format.rx_size];
     let mut received = 0u64;
@@ -149,6 +168,9 @@ fn receive(
     let start = Instant::now();
     let mut last = start;
     while !stopping.load(Relaxed) && seconds.is_none_or(|s| start.elapsed().as_secs() < s) {
+        if traffic == Traffic::Desktop && owner_disconnected(libc::STDIN_FILENO)? {
+            break;
+        }
         let n = match read_usb(&mut buf) {
             Ok(n) => n,
             Err(e)
@@ -165,7 +187,9 @@ fn receive(
             received += n as u64;
             let block = buf.get(..n).context("Invalid USB receive count")?;
             ntb::decode(block, |frame| {
-                if !stopping.load(Relaxed) && ntb::permitted(frame, ntb::Direction::FromMac) {
+                if !stopping.load(Relaxed)
+                    && ntb::permitted(frame, ntb::Direction::FromMac, traffic)
+                {
                     match tap.write(frame) {
                         Ok(written) => {
                             ensure!(written == frame.len(), "Short TAP write");
@@ -234,6 +258,15 @@ fn forward(
 pub fn run() -> Result<()> {
     let args = Args::parse();
     let mac = Mac::detect(if args.second { 2 } else { 0 })?;
+    let traffic = if let Some(expected) = args.desktop {
+        ensure!(
+            expected == format!("{}:{}", mac.port, mac.number),
+            "The connected Mac changed. Pair again."
+        );
+        Traffic::Desktop
+    } else {
+        Traffic::File
+    };
     writeln!(
         io::stdout(),
         "Apple 05ac:{} on {} at {} Mbit/s, NCM interfaces {} and {}",
@@ -245,6 +278,16 @@ pub fn run() -> Result<()> {
     )?;
     if args.check {
         return Ok(());
+    }
+    if traffic == Traffic::Desktop {
+        use std::os::unix::fs::FileTypeExt;
+        ensure!(
+            std::fs::metadata("/proc/self/fd/0")?.file_type().is_fifo(),
+            "Desktop mode requires a control pipe from USB Direct Transfer."
+        );
+        if owner_disconnected(libc::STDIN_FILENO)? {
+            return Ok(());
+        }
     }
     // SAFETY: geteuid has no arguments. Signal handlers only store an atomic flag.
     unsafe {
@@ -286,6 +329,7 @@ pub fn run() -> Result<()> {
                 mac.packet,
                 &sent,
                 &STOP,
+                traffic,
             )
         },
         || {
@@ -296,6 +340,7 @@ pub fn run() -> Result<()> {
                 &sent,
                 args.seconds,
                 &STOP,
+                traffic,
             )
         },
     );
@@ -320,6 +365,14 @@ pub fn run() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+    #[test]
+    fn closing_the_app_control_pipe_stops_the_helper() {
+        let (read, write) = io::pipe().unwrap();
+        assert!(!owner_disconnected(read.as_raw_fd()).unwrap());
+        drop(write);
+        assert!(owner_disconnected(read.as_raw_fd()).unwrap());
+    }
 
     // A datagram pair preserves TAP's one-frame-per-read semantics without root,
     // a real adapter or a Mac. The USB closures inject errors on either endpoint.
@@ -370,8 +423,8 @@ mod tests {
             };
             let outcome = forward(
                 &stop,
-                || transmit(&tap, write, &format, 512, &sent, &stop),
-                || receive(&tap, idle, &format, &sent, Some(3), &stop),
+                || transmit(&tap, write, &format, 512, &sent, &stop, Traffic::File),
+                || receive(&tap, idle, &format, &sent, Some(3), &stop, Traffic::File),
             );
             if matches!(error, libc::ENODEV | libc::ESHUTDOWN) {
                 assert_eq!(outcome.unwrap(), None);
@@ -415,9 +468,10 @@ mod tests {
                         512,
                         &sent,
                         &stop,
+                        Traffic::File,
                     )
                 },
-                || receive(&tap, read, &format, &sent, Some(3), &stop),
+                || receive(&tap, read, &format, &sent, Some(3), &stop, Traffic::File),
             );
             if error == 0 {
                 assert!(outcome.is_err());
@@ -448,7 +502,8 @@ mod tests {
                 Ok(62)
             })
         };
-        let (_, delivered) = receive(&tap, read, &format, &sent, None, &stop).unwrap();
+        let (_, delivered) =
+            receive(&tap, read, &format, &sent, None, &stop, Traffic::File).unwrap();
         assert_eq!(delivered, 0);
         assert_eq!(
             peer.recv(&mut [0; 62]).unwrap_err().kind(),

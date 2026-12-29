@@ -1,5 +1,11 @@
 # USB file transfer between Ubuntu and macOS
 
+## Desktop app
+
+Open [USB Direct Transfer](DESKTOP.md) on both computers and choose **Pair**. The app prefers Thunderbolt when available and sets up USB 2 automatically when needed. Approve the Ubuntu system prompt if it appears, then compare pairing codes. The app supports encrypted file and folder transfers without running the scripts below.
+
+## Standalone USB scripts
+
 Send **one regular file of any type** in either direction over a USB-C cable. Photos, videos, PDFs, ZIP archives, programs, text and files without extensions all use the same commands. The default is **64 GiB per file**. You can change it with `--max-gib` on Ubuntu.
 
 **Use non-sensitive files and a trusted Mac.** The receiver checks the SHA-256 checksum for copying errors. The connection uses plain TCP without encryption or device authentication.
