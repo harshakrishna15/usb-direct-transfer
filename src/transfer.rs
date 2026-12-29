@@ -834,7 +834,7 @@ pub(crate) struct Destination {
     directory: PathBuf,
     base: PathBuf,
     // Hold the staging lock through publication and receipt confirmation.
-    _lock: File,
+    _lock: StagingLock,
 }
 
 impl Destination {
@@ -1620,7 +1620,17 @@ fn verify_marker(base: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock_staging(base: &Path) -> Result<File> {
+struct StagingLock(File);
+
+impl Drop for StagingLock {
+    fn drop(&mut self) {
+        // A concurrent adapter scan can briefly inherit the file description
+        // between fork and exec. Release the lock when this operation ends.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn lock_staging(base: &Path) -> Result<StagingLock> {
     require_directory(base)?;
     let path = base.join("lock");
     let mut options = OpenOptions::new();
@@ -1630,7 +1640,7 @@ fn lock_staging(base: &Path) -> Result<File> {
     ensure!(is_regular(&lock.metadata()?), "Invalid staging lock");
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("This destination is busy with another transfer")?;
-    Ok(lock)
+    Ok(StagingLock(lock))
 }
 
 fn remove_temporary_entries(directory: &Path, prefix: &str) -> Result<()> {
@@ -2272,12 +2282,10 @@ mod tests {
 
         fn requests(&self) -> Vec<u32> {
             self.outgoing
-                .chunks_exact(4)
-                .map(|chunk| {
-                    let mut index = [0; 4];
-                    index.copy_from_slice(chunk);
-                    u32::from_be_bytes(index)
-                })
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| u32::from_be_bytes(chunk))
                 .filter(|index| *index != u32::MAX)
                 .collect()
         }
@@ -2297,6 +2305,19 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_childs_inherited_descriptor_cannot_delay_the_next_transfer() -> Result<()> {
+        let to = tempfile::tempdir()?;
+        let first = Destination::open(to.path())?;
+        // A concurrently spawned process can hold this duplicate until exec.
+        let _inherited = first._lock.0.try_clone()?;
+        assert!(Destination::open(to.path()).is_err());
+        drop(first);
+        let _retry = Destination::open(to.path())?;
+        Ok(())
     }
 
     #[test]
