@@ -1,0 +1,368 @@
+//! USB CDC NCM 1.0, §§3.2–3.3 and 6.2.1. Only the 16-bit, no-CRC format
+//! negotiated by the host is accepted. All integers on the wire are LE.
+use anyhow::{Result, ensure};
+use usb_direct_transfer::{DISCOVERY_PORT, SESSION_PORT};
+
+pub const MAX_FRAME: usize = 1514;
+
+pub struct Format {
+    pub rx_size: usize,
+    pub tx_size: usize,
+    pub can_select_format: bool,
+    ndp: usize,
+    divisor: usize,
+    remainder: usize,
+    max_frames: usize,
+}
+
+fn word(b: &[u8], at: usize) -> usize {
+    u16::from_le_bytes([b[at], b[at + 1]]) as usize
+}
+
+fn put(b: &mut [u8], at: usize, value: usize) {
+    b[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+}
+
+impl Format {
+    pub fn parse(p: &[u8]) -> Result<Self> {
+        ensure!(p.len() == 28 && word(p, 0) == 28, "Invalid NCM parameters");
+        ensure!(p[2] & 1 != 0, "The Mac does not offer NTB16");
+        let size = |i| u32::from_le_bytes(p[i..i + 4].try_into().unwrap()) as usize;
+        let rx_size = size(4).min(16384);
+        let tx_size = size(16).min(16384);
+        ensure!(rx_size >= 2048 && tx_size >= 2048, "NCM buffers too small");
+        let divisor = word(p, 20);
+        let remainder = word(p, 22);
+        let alignment = word(p, 24);
+        for a in [divisor, alignment] {
+            ensure!(
+                a.is_power_of_two() && (4..=256).contains(&a),
+                "Invalid NCM alignment"
+            );
+        }
+        ensure!(remainder < divisor, "Invalid NCM payload remainder");
+        let max_frames = match word(p, 26) {
+            0 => 16,
+            n => n.min(16),
+        };
+        let format = Self {
+            rx_size,
+            tx_size,
+            can_select_format: p[2] & 2 != 0,
+            ndp: 12usize.next_multiple_of(alignment),
+            divisor,
+            remainder,
+            max_frames,
+        };
+        ensure!(
+            format.frame_offset(format.table_end()) + MAX_FRAME < tx_size,
+            "NCM alignment leaves too little room for an Ethernet frame"
+        );
+        Ok(format)
+    }
+
+    fn table_end(&self) -> usize {
+        self.ndp + 8 + 4 * (self.max_frames + 1)
+    }
+
+    fn frame_offset(&self, end: usize) -> usize {
+        // NCM alignment applies to the payload following the Ethernet header.
+        end + (self.remainder + self.divisor - (end + 14) % self.divisor) % self.divisor
+    }
+
+    // Reserve a small pointer table up front. Keep room for a short USB
+    // packet when the last datagram would end exactly on a packet boundary.
+    pub fn encode(
+        &self,
+        buf: &mut [u8],
+        seq: u16,
+        packet: usize,
+        mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        let mut end = self.table_end();
+        let mut count = 0;
+        buf[..end].fill(0);
+        while count < self.max_frames {
+            let start = self.frame_offset(end);
+            if start + MAX_FRAME + 1 > self.tx_size {
+                break;
+            }
+            let len = read(&mut buf[start..start + MAX_FRAME])?;
+            if len == 0 {
+                break;
+            }
+            buf[end..start].fill(0);
+            put(buf, self.ndp + 8 + 4 * count, start);
+            put(buf, self.ndp + 10 + 4 * count, len);
+            end = start + len;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        if end.is_multiple_of(packet) {
+            buf[end] = 0;
+            end += 1;
+        }
+        buf[..4].copy_from_slice(b"NCMH");
+        put(buf, 4, 12);
+        put(buf, 6, seq as usize);
+        put(buf, 8, end);
+        put(buf, 10, self.ndp);
+        buf[self.ndp..self.ndp + 4].copy_from_slice(b"NCM0");
+        put(buf, self.ndp + 4, 12 + 4 * count);
+        Ok(end)
+    }
+}
+
+pub fn decode(block: &[u8], mut deliver: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    ensure!(
+        block.len() >= 12 && &block[..4] == b"NCMH" && word(block, 4) == 12,
+        "Invalid NTB16 header"
+    );
+    let len = word(block, 8);
+    ensure!((12..=block.len()).contains(&len), "Invalid NTB16 length");
+    let mut table = word(block, 10);
+    // Limit both chaining and amplification even for a broken USB device.
+    let mut ranges = [(0, 0); 128];
+    let mut count = 0;
+    let mut tables = [(0, 0); 8];
+    let mut table_count = 0;
+    while table != 0 {
+        ensure!(
+            table_count < tables.len()
+                && table >= 12
+                && table + 8 <= len
+                && &block[table..table + 4] == b"NCM0",
+            "Invalid NDP16"
+        );
+        let size = word(block, table + 4);
+        ensure!(
+            size >= 16 && size.is_multiple_of(4) && table + size <= len,
+            "Invalid NDP16 length"
+        );
+        for &(first, last) in &tables[..table_count] {
+            ensure!(
+                table >= last || table + size <= first,
+                "Overlapping NDP16 tables"
+            );
+        }
+        tables[table_count] = (table, table + size);
+        table_count += 1;
+        let mut terminated = false;
+        for i in (table + 8..table + size).step_by(4) {
+            let start = word(block, i);
+            let bytes = word(block, i + 2);
+            if start == 0 && bytes == 0 {
+                terminated = true;
+                break;
+            }
+            ensure!(
+                count < ranges.len() && start >= 12 && bytes >= 14 && start + bytes <= len,
+                "Invalid Ethernet datagram"
+            );
+            for &(first, last) in &ranges[..count] {
+                ensure!(
+                    start >= last || start + bytes <= first,
+                    "Overlapping Ethernet datagrams"
+                );
+            }
+            ranges[count] = (start, start + bytes);
+            count += 1;
+        }
+        ensure!(terminated, "Unterminated NDP16");
+        table = word(block, table + 6);
+    }
+    for &(start, end) in &ranges[..count] {
+        for &(first, last) in &tables[..table_count] {
+            ensure!(start >= last || end <= first, "Datagram inside NDP16 table");
+        }
+    }
+    for &(start, end) in &ranges[..count] {
+        deliver(&block[start..end])?;
+    }
+    Ok(())
+}
+
+// Keep the temporary adapter link-local. Do not forward router advertisements,
+// external traffic or unrelated services between the machines.
+pub fn permitted(frame: &[u8]) -> bool {
+    if !(55..=MAX_FRAME).contains(&frame.len())
+        || frame[12..14] != [0x86, 0xdd]
+        || frame[14] >> 4 != 6
+    {
+        return false;
+    }
+    let size = u16::from_be_bytes([frame[18], frame[19]]) as usize;
+    if size == 0 || size + 54 > frame.len() {
+        return false;
+    }
+    let is_local = |a: &[u8]| a[0] == 0xfe && a[1] & 0xc0 == 0x80;
+    let from = &frame[22..38];
+    let to = &frame[38..54];
+    let multicast = to[0] == 0xff && to[1] & 0xf == 2;
+    if !is_local(to) && !multicast {
+        return false;
+    }
+    let body = &frame[54..54 + size];
+    if frame[20] == 58 && matches!(body[0], 135 | 136) {
+        return frame[21] == 255
+            && size >= 24
+            && is_local(&body[8..24])
+            && (is_local(from) || (body[0] == 135 && from == [0; 16]));
+    }
+    if !is_local(from) {
+        return false;
+    }
+    let port = |i| u16::from_be_bytes([body[i], body[i + 1]]);
+    match frame[20] {
+        58 => size >= 8 && matches!(body[0], 128 | 129),
+        17 => size >= 8 && port(2) == DISCOVERY_PORT,
+        // Only open a connection to the app's listener. Replies travel
+        // from that port to the initiating machine's ephemeral port.
+        6 => {
+            !multicast
+                && size >= 20
+                && (port(2) == SESSION_PORT || (port(0) == SESSION_PORT && body[13] & 0x12 != 0x02))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> [u8; 28] {
+        [
+            28, 0, 3, 0, 0, 64, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 64, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0,
+        ]
+    }
+
+    #[test]
+    fn validates_negotiation_and_pads_full_packets() {
+        let mut p = params();
+        for i in 0..p.len() {
+            assert!(Format::parse(&p[..i]).is_err());
+        }
+        p[2] = 2;
+        assert!(Format::parse(&p).is_err());
+        p[2] = 1;
+        p[20] = 3;
+        assert!(Format::parse(&p).is_err());
+        p[20] = 8;
+        p[22] = 8;
+        assert!(Format::parse(&p).is_err());
+        p[22] = 2;
+        p[24] = 16;
+        p[26] = 1;
+        let format = Format::parse(&p).unwrap();
+        assert!(!format.can_select_format);
+        let mut block = vec![0xff; format.tx_size];
+        let bytes = 512 - format.frame_offset(format.table_end());
+        let n = format
+            .encode(&mut block, u16::MAX, 512, |out| {
+                out[..bytes].fill(123);
+                Ok(bytes)
+            })
+            .unwrap();
+        assert_eq!(n, 513);
+        assert_eq!(block[512], 0);
+        assert_eq!(word(&block, 10), 16);
+        assert_eq!((word(&block, 24) + 14) % 8, 2);
+        decode(&block[..n], |frame| {
+            assert_eq!(frame, vec![123; bytes]);
+            Ok(())
+        })
+        .unwrap();
+        put(&mut block, 24, 16);
+        assert!(decode(&block[..n], |_| panic!("accepted overlapping data")).is_err());
+    }
+
+    #[test]
+    fn frames_round_trip_and_reject_invalid_blocks() {
+        let format = Format::parse(&params()).unwrap();
+        assert_eq!(format.rx_size, 16384);
+        assert!(format.can_select_format);
+        let mut block = vec![0x55; format.tx_size];
+        let mut frames = [vec![12; 1514], vec![24; 90]].into_iter();
+        let n = format
+            .encode(&mut block, 42, 512, |out| {
+                let Some(frame) = frames.next() else {
+                    return Ok(0);
+                };
+                out[..frame.len()].copy_from_slice(&frame);
+                Ok(frame.len())
+            })
+            .unwrap();
+        assert_eq!((word(&block, 20) + 14) % 4, 0);
+        let mut output = vec![];
+        decode(&block[..n], |f| {
+            output.push(f.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(output, [vec![12; 1514], vec![24; 90]]);
+        for i in 0..n {
+            assert!(
+                decode(&block[..i], |_| panic!(
+                    "delivered a frame from a truncated NTB"
+                ))
+                .is_err()
+            );
+        }
+        put(&mut block, 18, 12);
+        assert!(decode(&block[..n], |_| panic!("accepted cyclic table")).is_err());
+    }
+
+    #[test]
+    fn allow_only_local_icmp_and_transfer_ports() {
+        let mut packet = [0u8; 74];
+        packet[12..14].copy_from_slice(&[0x86, 0xdd]);
+        packet[14] = 0x60;
+        packet[19] = 20;
+        packet[20] = 58;
+        packet[22..24].copy_from_slice(&[0xfe, 0x80]);
+        packet[38..40].copy_from_slice(&[0xfe, 0x80]);
+        packet[54] = 128;
+        assert!(permitted(&packet));
+        packet[54] = 134;
+        assert!(!permitted(&packet));
+        packet[20] = 6;
+        packet[56..58].copy_from_slice(&22u16.to_be_bytes());
+        assert!(!permitted(&packet));
+        packet[56..58].copy_from_slice(&48393u16.to_be_bytes());
+        packet[67] = 2;
+        assert!(permitted(&packet));
+        packet[54..56].copy_from_slice(&48393u16.to_be_bytes());
+        packet[56..58].copy_from_slice(&49123u16.to_be_bytes());
+        assert!(!permitted(&packet));
+        packet[67] = 0x12;
+        assert!(permitted(&packet));
+        packet[22] = 0x20;
+        assert!(!permitted(&packet));
+    }
+
+    #[test]
+    fn supports_scoped_discovery_and_address_resolution() {
+        let mut packet = [0u8; 78];
+        packet[12..14].copy_from_slice(&[0x86, 0xdd]);
+        packet[14] = 0x60;
+        packet[19] = 24;
+        packet[20] = 58;
+        packet[21] = 255;
+        packet[38..40].copy_from_slice(&[0xff, 0x02]);
+        packet[54] = 135;
+        packet[62..64].copy_from_slice(&[0xfe, 0x80]);
+        assert!(permitted(&packet));
+        packet[21] = 1;
+        assert!(!permitted(&packet));
+        packet[22..24].copy_from_slice(&[0xfe, 0x80]);
+        packet[38..40].copy_from_slice(&[0xff, 0x12]);
+        packet[20] = 17;
+        packet[56..58].copy_from_slice(&48394u16.to_be_bytes());
+        assert!(permitted(&packet));
+        packet[39] = 0x15;
+        assert!(!permitted(&packet));
+    }
+}

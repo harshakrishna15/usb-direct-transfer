@@ -16,7 +16,8 @@ use std::{
 };
 
 pub const SESSION_PORT: u16 = 48393;
-const DISCOVERY_PORT: u16 = 48394;
+pub const DISCOVERY_PORT: u16 = 48394;
+pub const MAC_USB_PRODUCT_IDS: [&str; 3] = ["1902", "1903", "1905"];
 const DISCOVERY_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
 const DISCOVERY_V6: Ipv6Addr = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x8ce0, 0xe1bd);
 const DISCOVERY: &[u8; 8] = b"UDT1HERE";
@@ -1470,7 +1471,23 @@ fn scan_linux(
         if link.ifindex == 0 || name.contains('/') || matches!(name, "" | "." | "..") {
             continue;
         }
-        let device = net_root.join(name).join("device");
+        let adapter = net_root.join(name);
+        if let Some((product, private)) = userspace_ncm(&adapter, usb_root) {
+            ranked.push((
+                private,
+                Cable {
+                    name: name.into(),
+                    kind: "USB",
+                    driver: format!("usb-ncm 05ac:{product}"),
+                    up: link.up(),
+                    addresses: link.addresses()
+                        .filter(|address| matches!(address.ip, IpAddr::V6(ip) if ip.is_unicast_link_local()))
+                        .collect(),
+                },
+            ));
+            continue;
+        }
+        let device = adapter.join("device");
         let Ok(usb_driver) = fs::read_link(device.join("driver")) else {
             continue;
         };
@@ -1515,9 +1532,69 @@ fn scan_linux(
     devices.sort_unstable();
     devices.dedup();
     if !devices.is_empty() && !cables.iter().any(|cable| cable.kind == "USB") {
-        devices.push("The Mac enumerated over USB but no supported cdc_ncm network adapter appeared. Check whether the running Linux kernel supports this device ID.".into());
+        devices
+            .push("The Mac is visible over USB. Waiting for a cdc_ncm or usb-ncm adapter.".into());
     }
     Scan { cables, devices }
+}
+
+// Accept only a non-persistent TAP tied to a currently claimed Apple NCM
+// pair. A virtual adapter name alone is never evidence of a direct cable.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn userspace_ncm(adapter: &std::path::Path, usb_root: &std::path::Path) -> Option<(String, bool)> {
+    use std::fs;
+    let name = adapter.file_name()?.to_str()?.strip_prefix("udtusb")?;
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let flags = fs::read_to_string(adapter.join("tun_flags")).ok()?;
+    let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()?;
+    // IFF_TAP and IFF_NO_PI, without IFF_TUN or IFF_PERSIST.
+    if flags & 0x1803 != 0x1002 {
+        return None;
+    }
+    let tag = fs::read_to_string(adapter.join("ifalias")).ok()?;
+    let mut fields = tag.trim().strip_prefix("usb-direct-transfer:")?.split(':');
+    let port = fields.next()?;
+    let number = fields.next()?.parse::<u8>().ok()?;
+    let pair = fields.next()?.parse::<u8>().ok()?;
+    if fields.next().is_some()
+        || !matches!(pair, 0 | 2)
+        || !port.contains('-')
+        || !port
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+    {
+        return None;
+    }
+    let device = usb_root.join(port);
+    let product = apple_ncm_product(&device)?;
+    if fs::read_to_string(device.join("devnum"))
+        .ok()?
+        .trim()
+        .parse::<u8>()
+        .ok()?
+        != number
+    {
+        return None;
+    }
+    for (i, class, setting) in [(pair, "02", "0"), (pair + 1, "0a", "1")] {
+        let interface = device.join(format!("{port}:1.{i}"));
+        let driver = fs::read_link(interface.join("driver")).ok()?;
+        if driver.file_name()? != "usbfs"
+            || fs::read_to_string(interface.join("bInterfaceClass"))
+                .ok()?
+                .trim()
+                != class
+            || fs::read_to_string(interface.join("bAlternateSetting"))
+                .ok()?
+                .trim()
+                != setting
+        {
+            return None;
+        }
+    }
+    Some((product, pair == 2))
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -1525,7 +1602,7 @@ fn apple_ncm_product(device: &std::path::Path) -> Option<String> {
     let vendor = std::fs::read_to_string(device.join("idVendor")).ok()?;
     let product = std::fs::read_to_string(device.join("idProduct")).ok()?;
     let product = product.trim();
-    (vendor.trim().eq_ignore_ascii_case("05ac") && matches!(product, "1902" | "1903" | "1905"))
+    (vendor.trim().eq_ignore_ascii_case("05ac") && MAC_USB_PRODUCT_IDS.contains(&product))
         .then(|| product.to_owned())
 }
 
@@ -1605,6 +1682,73 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn userspace_tap_requires_a_live_usb_pair_and_link_local_ipv6() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let net = fixture.path().join("net");
+        let usb = fixture.path().join("usb");
+        let adapter = net.join("udtusb0");
+        let mac = usb.join("3-4");
+        fs::create_dir_all(&adapter).unwrap();
+        fs::create_dir_all(&mac).unwrap();
+        fs::write(mac.join("idVendor"), "05ac").unwrap();
+        fs::write(mac.join("idProduct"), "1902").unwrap();
+        fs::write(mac.join("devnum"), "11").unwrap();
+        fs::write(adapter.join("tun_flags"), "0x1002\n").unwrap();
+        let tag = adapter.join("ifalias");
+        fs::write(&tag, "usb-direct-transfer:3-4:11:0\n").unwrap();
+        let scan = || {
+            let links = serde_json::from_str(
+                r#"[{
+                "ifindex":6,"ifname":"udtusb0","operstate":"UNKNOWN","flags":["UP","LOWER_UP"],
+                "addr_info":[{"local":"fe80::6","prefixlen":64},
+                             {"local":"192.168.0.1","prefixlen":24},
+                             {"local":"2001:db8::6","prefixlen":64}]}]"#,
+            )
+            .unwrap();
+            scan_linux(links, &net, &usb)
+        };
+        for pair in [0, 1] {
+            assert!(scan().cables.is_empty());
+            let dir = mac.join(format!("3-4:1.{pair}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("bInterfaceClass"),
+                if pair == 0 { "02" } else { "0a" },
+            )
+            .unwrap();
+            fs::write(dir.join("bAlternateSetting"), format!(" {pair}\n")).unwrap();
+            symlink("/sys/bus/usb/drivers/usbfs", dir.join("driver")).unwrap();
+        }
+        let snapshot = scan();
+        let (name, addresses, _) = select(&snapshot, &Options::default()).unwrap();
+        assert_eq!(name, "udtusb0");
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].ip.to_string(), "fe80::6");
+        assert_eq!(snapshot.cables[0].driver, "usb-ncm 05ac:1902");
+        for invalid in [
+            "usb-direct-transfer:3-4:12:0",
+            "usb-direct-transfer:../3-4:11:0",
+            "usb-direct-transfer:3-4:11:2",
+            "unrelated",
+        ] {
+            fs::write(&tag, invalid).unwrap();
+            assert!(scan().cables.is_empty());
+        }
+        fs::write(&tag, "usb-direct-transfer:3-4:11:0").unwrap();
+        fs::write(adapter.join("tun_flags"), "0x1802").unwrap();
+        assert!(scan().cables.is_empty());
+        fs::write(adapter.join("tun_flags"), "0x1002").unwrap();
+        fs::write(mac.join("3-4:1.1/bAlternateSetting"), "0").unwrap();
+        assert!(scan().cables.is_empty());
+        fs::write(mac.join("3-4:1.1/bAlternateSetting"), "1").unwrap();
+        fs::write(mac.join("idProduct"), "12a8").unwrap();
+        assert!(scan().cables.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn linux_filters_adapters_and_uses_the_public_ncm_pair() {
         use std::{fs, os::unix::fs::symlink};
 
@@ -1661,7 +1805,7 @@ mod tests {
             no_adapters
                 .devices
                 .iter()
-                .any(|entry| entry.contains("no supported cdc_ncm"))
+                .any(|entry| entry.contains("Waiting for a cdc_ncm or usb-ncm adapter"))
         );
     }
 

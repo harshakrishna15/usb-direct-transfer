@@ -272,7 +272,7 @@ mod linux {
     use super::*;
     use std::{fs, io, path::Path, process::Command, time::Duration};
 
-    const MAC_IDS: [&str; 3] = ["1902", "1903", "1905"];
+    use crate::MAC_USB_PRODUCT_IDS as MAC_IDS;
 
     #[derive(Debug, Clone)]
     struct UsbDevice {
@@ -670,7 +670,12 @@ mod linux {
                     .collect()
             })
             .unwrap_or_default();
+        let userspace = report
+            .interfaces
+            .iter()
+            .any(|interface| interface.status.starts_with("USB · usb-ncm "));
         match aliases {
+            _ if userspace => report.details.push("The usb-ncm helper is handling this USB link. It does not require a kernel driver update.".into()),
             Ok(_) if !missing.is_empty() => report.details.push(format!("Installed cdc_ncm has no explicit Mac match for: {}. This check concerns driver binding after USB detection.", missing.iter().map(|id| format!("05ac:{id}")).collect::<Vec<_>>().join(", "))),
             Ok(_) => report.details.push("Installed cdc_ncm has explicit entries for the known Mac product IDs. A matching entry alone does not prove successful binding.".into()),
             Err(error) => report.details.push(format!("Mac driver support could not be checked: {error}")),
@@ -678,7 +683,13 @@ mod linux {
         let bound = macs
             .iter()
             .any(|mac| mac.drivers.iter().any(|driver| driver == "cdc_ncm"));
-        let driver_check = if bound
+        let driver_check = if userspace {
+            check(
+                "USB driver support",
+                CheckState::Ready,
+                "The temporary usb-ncm adapter is using the Mac's USB networking interfaces.",
+            )
+        } else if bound
             || report
                 .interfaces
                 .iter()
@@ -770,7 +781,7 @@ mod linux {
                     .iter()
                     .find(|mac| missing.contains(&mac.product.as_str()))
                 {
-                    report.next_steps.push(format!("The installed cdc_ncm driver lacks a match for this Mac (05ac:{}). Use a distribution kernel containing the Mac fix, or the documented Ubuntu module backport for the running kernel.", mac.product));
+                    report.next_steps.push(format!("The installed cdc_ncm driver lacks a match for this Mac (05ac:{}). Try the temporary usb-ncm helper on Linux, a distribution kernel with Mac support, or the Ubuntu module backport.", mac.product));
                 } else if !macs.is_empty() {
                     report.next_steps.push("Inspect the kernel history for cdc_ncm binding errors. If driver support is unknown, check modinfo -F alias cdc_ncm; an explicit Mac entry must use Apple's private-interface handling.".into());
                 } else {
@@ -833,6 +844,34 @@ mod linux {
             assert_eq!(report.checks[0].state, CheckState::Ready);
             assert!(report.next_steps[0].contains("05ac:1902"));
             assert!(report.next_steps[0].contains("backport"));
+        }
+
+        #[test]
+        fn a_live_userspace_adapter_does_not_require_a_kernel_fix() {
+            let mut mac = usb("1902");
+            mac.drivers.push("usbfs".into());
+            let tap = Interface {
+                name: "udtusb0".into(),
+                address: "fe80::6".into(),
+                status: "USB · usb-ncm 05ac:1902 · interface ready".into(),
+                up: true,
+                ready: true,
+            };
+            let report = diagnose(
+                Ok(vec![mac]),
+                &[],
+                &Ok(String::new()),
+                Ok((vec![tap], vec![])),
+            );
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .all(|check| check.state == CheckState::Ready)
+            );
+            assert!(report.checks[1].detail.contains("usb-ncm"));
+            assert!(!report.text().contains("cdc_ncm"));
+            assert!(!report.text().contains("backport"));
         }
 
         #[test]
