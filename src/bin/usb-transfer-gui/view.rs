@@ -1,16 +1,26 @@
+use super::appearance::{
+    Icon, draw_icon, drop_outline, emphasis, file_icon, icon, icon_button, icon_only,
+    primary_style, success_color,
+};
 use super::{
-    Desktop, OTHER_COMPUTER, Page, Pairing, Progress, RATE_STALE_AFTER, TransferResult,
+    Desktop, OTHER_COMPUTER, Page, Pairing, Pick, Preview, SourceKind, TransferResult,
     display_name, nonempty, size,
 };
 use eframe::egui::{
-    self, Align, Color32, FontFamily, FontId, Frame, Layout, RichText, Stroke, TextStyle, Ui, vec2,
+    self, Align, AtomExt as _, Color32, Frame, Layout, RichText, Stroke, TextStyle, Ui, vec2,
 };
-use std::time::{Duration, Instant};
-use usb_direct_transfer::{CheckState, ConnectionReport, LinkStatus, PreparationProgress};
+use std::time::Duration;
+use usb_direct_transfer::{CheckState, ConnectionReport, LinkStatus};
 
-const BLUE: Color32 = Color32::from_rgb(39, 85, 207);
-const CONTENT_WIDTH: f32 = 640.0;
-const PROGRESS_BAR_HEIGHT: f32 = 12.0;
+const ROW: f32 = 48.;
+const CONTENT_WIDTH: f32 = 660.0;
+const FILES: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+const FOLDERS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::O,
+);
+const CHOOSE_WIDTH: f32 = 158.;
 const PAIRING_HINT_DELAY: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,9 +35,9 @@ pub(super) enum Detail {
 impl Detail {
     fn title(self) -> &'static str {
         match self {
-            Self::SavedTransfers => "Saved transfers",
+            Self::SavedTransfers => "Interrupted transfers",
             Self::Connection => "Connection diagnostics",
-            Self::ManualPairing => "Manual pairing",
+            Self::ManualPairing => "Pairing mode",
             Self::Remembered => "Remembered computer",
             Self::TransferResult => "Renamed and skipped items",
         }
@@ -41,219 +51,223 @@ pub(super) enum DiagnosticsTab {
     Hardware,
 }
 
-impl Page {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Transfers => "Transfers",
-            Self::Settings => "Settings",
-        }
-    }
-}
-
-pub(super) fn configure_style(ctx: &egui::Context) {
-    for theme in [egui::Theme::Light, egui::Theme::Dark] {
-        ctx.style_mut_of(theme, |style| {
-            let (canvas, surface, inset, border, text, muted, accent) = match theme {
-                egui::Theme::Light => (
-                    rgb(248, 250, 252),
-                    Color32::WHITE,
-                    rgb(230, 238, 253),
-                    rgb(216, 224, 235),
-                    rgb(23, 33, 50),
-                    rgb(78, 93, 115),
-                    BLUE,
-                ),
-                egui::Theme::Dark => (
-                    rgb(18, 23, 32),
-                    rgb(24, 31, 42),
-                    rgb(33, 47, 70),
-                    rgb(49, 61, 81),
-                    rgb(237, 242, 250),
-                    rgb(166, 181, 202),
-                    rgb(151, 180, 249),
-                ),
-            };
-            for (kind, points) in [
-                (TextStyle::Heading, 22.0),
-                (TextStyle::Body, 15.0),
-                (TextStyle::Button, 14.0),
-                (TextStyle::Small, 13.0),
-            ] {
-                style
-                    .text_styles
-                    .insert(kind, FontId::new(points, FontFamily::Proportional));
-            }
-            style.spacing.item_spacing = vec2(8.0, 8.0);
-            style.spacing.interact_size.y = 32.0;
-            style.spacing.button_padding = vec2(12.0, 6.0);
-            style.spacing.scroll = egui::style::ScrollStyle::floating();
-
-            let visuals = &mut style.visuals;
-            visuals.panel_fill = canvas;
-            visuals.window_fill = surface;
-            visuals.extreme_bg_color = canvas;
-            visuals.faint_bg_color = inset;
-            visuals.weak_text_color = Some(muted);
-            visuals.hyperlink_color = accent;
-            visuals.menu_corner_radius = 12.into();
-            visuals.selection.bg_fill = BLUE;
-            visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-            let widgets = &mut visuals.widgets;
-            widgets.noninteractive.fg_stroke.color = text;
-            widgets.noninteractive.bg_stroke.color = border;
-            widgets.inactive.fg_stroke.color = text;
-            widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
-            widgets.inactive.bg_fill = surface;
-            widgets.inactive.weak_bg_fill = surface;
-            widgets.hovered.fg_stroke.color = text;
-            widgets.hovered.weak_bg_fill = inset;
-            widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
-            widgets.active.fg_stroke.color = text;
-            widgets.active.weak_bg_fill = inset;
-            widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-            for widget in [
-                &mut widgets.inactive,
-                &mut widgets.hovered,
-                &mut widgets.active,
-            ] {
-                widget.corner_radius = 8.into();
-                widget.expansion = 0.0;
-            }
-        });
-    }
-}
-
 impl Desktop {
     pub(super) fn draw(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let margin = if ctx.content_rect().width() < 580.0 {
-            20
-        } else {
-            30
-        };
-        let nav_frame = Frame::new()
-            .fill(ctx.style().visuals.window_fill)
-            .inner_margin(egui::Margin::symmetric(margin, 8));
-        egui::TopBottomPanel::top("navigation")
-            .frame(nav_frame)
-            .show(ctx, |ui| {
-                column(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        self.nav_button(ui, Page::Transfers);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.nav_button(ui, Page::Settings);
-                        });
-                    });
-                });
-            });
-
         let comparing = matches!(self.pairing, Pairing::Compare(_));
-        let cable_ready = self
-            .connection
-            .as_ref()
-            .is_some_and(|report| report.preferred().is_some());
-        if !comparing {
-            egui::TopBottomPanel::top("connection")
-                .show_separator_line(false)
-                .frame(
-                    Frame::new()
-                        .fill(ctx.style().visuals.panel_fill)
-                        .inner_margin(egui::Margin::symmetric(margin, 8)),
-                )
-                .show(ctx, |ui| {
-                    column(ui, |ui| self.connection_ui(ui, cable_ready))
-                });
-        }
-        let panel =
-            Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(margin, 12));
-        egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
-            let body_height = ui.available_height();
-            let idle_height = if self.error.is_none()
-                && self.result.is_none()
-                && !self.sending
-                && !self.receiving
-                && self.last_sent.is_empty()
+        let compact = ctx.content_rect().width() < 500.0;
+        let margin = if compact { 16 } else { 24 };
+        if !comparing && self.detail.is_none() && !self.picker.is_open() {
+            let open_settings =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma));
+            if open_settings {
+                self.page = Page::Settings;
+            } else if self.page == Page::Settings
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
-                body_height
-            } else {
-                0.0
-            };
+                self.close_settings();
+            }
+        }
+
+        let mut insets = egui::Margin::symmetric(margin, 0);
+        if !comparing {
+            insets.top = if compact { 14 } else { 20 };
+        }
+        insets.bottom = if compact { 14 } else { 18 };
+        let panel = Frame::central_panel(&ctx.style()).inner_margin(insets);
+        egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
+            // Use a single background and measure the header before scrolling.
+            // Its height can change as the status wraps or the window resizes.
+            if !comparing {
+                column(ui, |ui| self.toolbar_ui(ui));
+                ui.add_space(f32::from(insets.top) - ui.spacing().item_spacing.y);
+            }
+            let height = ui.available_height();
             egui::ScrollArea::vertical()
                 .id_salt((self.page, comparing, self.incoming.is_some()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     column(ui, |ui| {
                         if comparing {
-                            self.pairing_code_ui(ui, body_height);
+                            self.pairing_code_ui(ui, height);
                             return;
                         }
+                        let bottom = ui.cursor().top() + height;
                         self.error_ui(ui);
-                        if self.incoming.is_none() || self.page != Page::Transfers || self.sending {
-                            self.transfer_ui(ui);
+                        if self.page == Page::Settings {
+                            self.settings_ui(ui, frame);
+                        } else if self.incoming.is_some() {
+                            self.incoming_ui(ui, frame, bottom);
+                        } else if self.sending() || self.receiving {
+                            self.active_transfer_ui(ui, bottom - ui.cursor().top());
+                        } else {
+                            self.send_ui(ui, frame, bottom);
                         }
-                        match self.page {
-                            Page::Transfers if self.incoming.is_some() => {
-                                self.incoming_ui(ui, frame)
-                            }
-                            Page::Transfers if self.sending || self.receiving => {}
-                            Page::Transfers => {
-                                self.send_ui(ui, (idle_height - 50.0).max(0.0));
-                                self.save_folder_ui(ui, frame);
-                            }
-                            Page::Settings => self.settings_ui(ui, frame),
-                        }
-                    })
+                    });
                 });
         });
         self.detail_ui(ctx);
     }
 
-    fn nav_button(&mut self, ui: &mut Ui, page: Page) {
-        let label = if page == Page::Transfers && self.incoming.is_some() {
-            "Transfers (1)"
-        } else {
-            page.label()
+    fn close_settings(&mut self) {
+        self.page = Page::Transfers;
+        self.confirm_discard = None;
+    }
+
+    fn toolbar_ui(&mut self, ui: &mut Ui) {
+        if self.page == Page::Settings {
+            ui.horizontal(|ui| {
+                let back = match (ui.available_width() < 368., self.incoming.is_some()) {
+                    (true, true) => "Back (1)",
+                    (false, true) => "Transfers (1)",
+                    (_, false) => "Transfers",
+                };
+                let button = icon_button(ui, Icon::Back, back, vec2(0., 36.), false)
+                    .on_hover_text("Back to transfers (Esc)");
+                if button.clicked() {
+                    self.close_settings();
+                }
+                // Keep the centered heading's hit area clear of the back button.
+                let title = ui.max_rect().shrink2(vec2(button.rect.width(), 0.));
+                ui.place(
+                    title,
+                    egui::Label::new(RichText::new("Settings").heading()).truncate(),
+                );
+            });
+            return;
+        }
+        if let Pairing::Searching(started) = self.pairing
+            && let Some(delay) = PAIRING_HINT_DELAY.checked_sub(started.elapsed())
+        {
+            ui.ctx().request_repaint_after(delay);
+        }
+        let active = self.active_transport.map_or("Cable", |kind| kind.label());
+        let detected = self.detected_link();
+        let (title, hint, action) = match &self.pairing {
+            Pairing::Idle if !self.options().automatic() => (
+                "Manual pairing".into(),
+                "Ready to connect using your settings.",
+                Some("Connect"),
+            ),
+            Pairing::Idle if let Some(kind) = detected => (
+                format!("{} detected", kind.label()),
+                "Open the app on both computers.",
+                Some("Connect"),
+            ),
+            Pairing::Idle if self.connection.is_none() => (
+                "Checking the cable…".into(),
+                "Looking for a direct connection.",
+                None,
+            ),
+            Pairing::Idle => (
+                format!("Waiting for {OTHER_COMPUTER}"),
+                "Open both apps and connect the USB cable.",
+                None,
+            ),
+            Pairing::Preparing(LinkStatus::Authorizing) => (
+                "Allow USB access".into(),
+                "Approve usb-ncm in Ubuntu’s permission dialog.",
+                Some("Cancel"),
+            ),
+            Pairing::Preparing(LinkStatus::Waiting) => (
+                "Waiting for a cable".into(),
+                "Connect both computers with a data cable.",
+                Some("Cancel"),
+            ),
+            Pairing::Preparing(state) => (
+                state.to_string(),
+                "Keep your Mac awake and unlocked.",
+                Some("Cancel"),
+            ),
+            Pairing::PortBusy => (
+                "Pairing port in use".into(),
+                "Close other copies of this app.",
+                Some("Cancel"),
+            ),
+            Pairing::Searching(started) if started.elapsed() >= PAIRING_HINT_DELAY => (
+                format!("Waiting for {OTHER_COMPUTER}"),
+                "Keep the app open on both computers.",
+                Some("Cancel"),
+            ),
+            Pairing::Searching(_) => (
+                format!("Connecting to {OTHER_COMPUTER}…"),
+                active,
+                Some("Cancel"),
+            ),
+            Pairing::WaitingForConfirmation => (
+                "Waiting for confirmation".into(),
+                "Confirm the code on the other computer.",
+                Some("Cancel"),
+            ),
+            Pairing::Paired => (
+                format!("{OTHER_COMPUTER} connected"),
+                active,
+                (!self.sending() && !self.receiving && self.incoming.is_none())
+                    .then_some("Disconnect"),
+            ),
+            Pairing::Disconnecting => ("Disconnecting…".into(), "Closing this connection.", None),
+            Pairing::Compare(_) => return,
         };
-        let selected = page == self.page;
-        let response = ui
-            .scope(|ui| {
-                let color = ui.visuals().hyperlink_color;
-                let selected_fill = ui.visuals().faint_bg_color;
-                ui.visuals_mut().selection.bg_fill = selected_fill;
-                ui.visuals_mut().selection.stroke.color = color;
-                let focus = ui.visuals().widgets.hovered.bg_stroke;
-                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                let icon = ui.id().with(page);
-                let atoms = (egui::Atom::custom(icon, vec2(18.0, 18.0)), label);
-                let enabled = !matches!(self.pairing, Pairing::Compare(_));
-                let button = ui
-                    .add_enabled_ui(enabled, |ui| {
-                        egui::Button::selectable(selected, atoms)
-                            .min_size(vec2(106.0, 38.0))
-                            .atom_ui(ui)
-                    })
-                    .inner;
-                if let Some(rect) = button.rect(icon) {
-                    let icon_color = if selected {
-                        color
-                    } else {
-                        ui.visuals().text_color()
+        let paired = matches!(self.pairing, Pairing::Paired);
+        let compact = ui.available_width() < 385.0;
+        let ((), (settings, clicked)) = egui::Sides::new().height(44.0).shrink_left().show(
+            ui,
+            |ui| {
+                if !compact {
+                    let (rect, _) = ui.allocate_exact_size(vec2(44., 44.), egui::Sense::hover());
+                    let accent = ui.visuals().hyperlink_color;
+                    let status = match self.pairing {
+                        Pairing::Paired => Color32::from_rgb(24, 177, 120),
+                        Pairing::Idle if detected.is_none() => Color32::from_rgb(141, 153, 176),
+                        _ => accent,
                     };
-                    draw_page_icon(ui, page, rect, icon_color);
-                }
-                if button.response.has_focus() {
-                    ui.painter().rect_stroke(
-                        button.response.rect,
-                        8,
-                        focus,
-                        egui::StrokeKind::Inside,
+                    ui.painter()
+                        .rect_filled(rect, 12, ui.visuals().faint_bg_color);
+                    draw_icon(ui, Icon::Computer, rect.shrink(9.), accent);
+                    ui.painter().circle(
+                        rect.right_bottom() - vec2(4., 5.),
+                        6.,
+                        status,
+                        Stroke::new(2.0_f32, ui.visuals().panel_fill),
                     );
+                    ui.add_space(4.);
                 }
-                button.response
-            })
-            .inner;
-        if response.clicked() && self.page != page {
-            self.page = page;
-            self.confirm_discard = None;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    ui.label(emphasis(title).size(if compact { 15. } else { 17. }));
+                    let subtitle = if paired {
+                        if compact {
+                            format!("{hint} · Encrypted")
+                        } else {
+                            format!("{hint}  ·  Encrypted")
+                        }
+                    } else {
+                        hint.into()
+                    };
+                    let size = if paired && compact { 12. } else { 13. };
+                    ui.add(egui::Label::new(RichText::new(subtitle).size(size).weak()).wrap());
+                });
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.spacing_mut().button_padding.x = if compact { 6. } else { 10. };
+                let settings = icon_only(ui, Icon::Settings, "Settings", 36.).clicked();
+                let clicked = match action {
+                    Some("Connect") => primary_button(ui, "Connect", true).clicked(),
+                    Some(label) => quiet_button(ui, label).clicked(),
+                    None => false,
+                };
+                (settings, clicked)
+            },
+        );
+        if settings {
+            self.page = Page::Settings;
+        }
+        if clicked {
+            if matches!(self.pairing, Pairing::Idle) {
+                self.begin();
+            } else {
+                self.request_disconnect();
+            }
         }
     }
 
@@ -322,503 +336,485 @@ impl Desktop {
         }
     }
 
-    fn connection_ui(&mut self, ui: &mut Ui, cable_ready: bool) {
-        if let Pairing::Searching(started) = self.pairing
-            && let Some(delay) = PAIRING_HINT_DELAY.checked_sub(started.elapsed())
-        {
-            ui.ctx().request_repaint_after(delay);
+    fn detected_link(&self) -> Option<super::Transport> {
+        let report = self.connection.as_ref()?;
+        report
+            .preferred()
+            .map(|link| link.transport)
+            .or(report.detected_usb)
+    }
+
+    fn send_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame, bottom: f32) {
+        if self.detail.is_none() && !self.picker.is_open() {
+            // Test the more specific shortcut first. egui accepts extra Shift.
+            let shortcut = ui.input_mut(|input| {
+                if input.consume_shortcut(&FOLDERS) {
+                    Some(Pick::Folders)
+                } else if input.consume_shortcut(&FILES) {
+                    Some(Pick::Files)
+                } else {
+                    None
+                }
+            });
+            if let Some(kind) = shortcut {
+                self.open_picker(frame, kind);
+            }
         }
-        let manual = !self.peer_text.trim().is_empty() || !self.interface_text.trim().is_empty();
-        let active = self
-            .active_transport
-            .map_or("the cable", |kind| kind.label());
-        let title_text;
-        let (title, action) = match self.pairing {
-            Pairing::Idle if manual => ("Manual pairing", Some("Connect")),
-            Pairing::Idle
-                if let Some(adapter) = self.connection.as_ref().and_then(|r| r.preferred()) =>
-            {
-                title_text = format!("{} connected", adapter.transport.label());
-                (title_text.as_str(), Some("Connect"))
-            }
-            Pairing::Idle
-                if let Some(usb) = self.connection.as_ref().and_then(|r| r.detected_usb) =>
-            {
-                title_text = format!("{} detected", usb.label());
-                (title_text.as_str(), Some("Connect"))
-            }
-            Pairing::Idle if self.connection.is_none() => ("Checking the cable…", None),
-            Pairing::Idle => ("Waiting for a cable", None),
-            Pairing::Preparing(ref state) => {
-                title_text = state.to_string();
-                (title_text.as_str(), Some("Cancel"))
-            }
-            Pairing::PortBusy => ("Pairing port in use", Some("Cancel")),
-            Pairing::Searching(started) if started.elapsed() >= PAIRING_HINT_DELAY => {
-                ("Still waiting for the other computer", Some("Cancel"))
-            }
-            Pairing::Searching(_) => {
-                title_text = format!("Connecting over {active}…");
-                (title_text.as_str(), Some("Cancel"))
-            }
-            Pairing::WaitingForConfirmation => ("Confirm on the other computer", Some("Cancel")),
-            Pairing::Paired => {
-                title_text = format!("{OTHER_COMPUTER} connected via {active}");
-                (
-                    title_text.as_str(),
-                    (!self.sending && !self.receiving).then_some("Disconnect"),
-                )
-            }
-            Pairing::Disconnecting => ("Disconnecting…", None),
-            Pairing::Compare(_) => return,
-        };
-        let idle = matches!(self.pairing, Pairing::Idle);
-        let clicked = ui
-            .allocate_ui_with_layout(
-                vec2(ui.available_width(), 40.0),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    let clicked = match action {
-                        Some(label) if idle => primary_button(ui, label, true).clicked(),
-                        Some(label) => quiet_button(ui, label).clicked(),
-                        None => false,
-                    };
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
-                        let color = match self.pairing {
-                            Pairing::Paired => success_color(ui),
-                            _ if cable_ready => ui.visuals().hyperlink_color,
-                            _ => ui.visuals().weak_text_color(),
-                        };
-                        ui.painter().circle_filled(rect.center(), 3.5, color);
-                        ui.add(egui::Label::new(title).truncate());
-                    });
-                    clicked
-                },
+
+        let dragging = ui.input(|input| !input.raw.hovered_files.is_empty());
+        if !self.queued.is_empty() {
+            self.transfer_result_banner(ui);
+            self.review_ui(ui, frame, bottom, dragging);
+            return;
+        }
+
+        let available = bottom - ui.cursor().top();
+        let height = (available - 54.).clamp(176., 460.);
+        if available > height + 54. {
+            ui.add_space((available - height - 54.) / 2.);
+        }
+        self.drop_area(ui, frame, height, dragging);
+        ui.add_space(6.);
+        if self.result.is_some() {
+            self.transfer_result_banner(ui);
+        } else if !self.remembered
+            && self.store.is_some()
+            && self.options().automatic()
+            && matches!(
+                self.pairing,
+                Pairing::Idle | Pairing::Preparing(_) | Pairing::Searching(_)
             )
-            .inner;
-        if clicked {
-            if idle {
-                self.begin();
-            } else {
-                self.request_disconnect();
-            }
-        }
-    }
-
-    fn send_ui(&mut self, ui: &mut Ui, idle_height: f32) {
-        let paired = matches!(self.pairing, Pairing::Paired);
-        let ready = paired && !self.sending && !self.receiving && self.incoming.is_none();
-        let can_choose = self.save_dialog.is_none() && self.picker.is_none();
-        if self.queued.is_empty() {
-            let dragging = ui.input(|input| !input.raw.hovered_files.is_empty());
-            let highlight = if dragging {
-                ui.visuals().faint_bg_color
-            } else {
-                Color32::TRANSPARENT
-            };
-            Frame::new()
-                .fill(highlight)
-                .corner_radius(12)
-                .show(ui, |ui| {
-                    ui.set_min_height(idle_height);
-                    ui.vertical_centered(|ui| {
-                        let (title, detail) = self.transfer_prompt(dragging);
-                        let caption = centered_caption(ui, &detail, ui.visuals().weak_text_color());
-                        ui.add_space(centered_padding(
-                            idle_height,
-                            152.0 + caption.size().y - ui.text_style_height(&TextStyle::Body),
-                        ));
-                        transfer_icon(ui, Page::Transfers);
-                        ui.add_space(8.0);
-                        heading(ui, &title);
-                        ui.label(caption);
-                        ui.add_space(8.0);
-                        if primary_button(ui, "Choose files and folders…", can_choose).clicked() {
-                            self.open_picker(ui.ctx());
-                        }
-                        ui.add_space(24.0);
-                    });
-                });
+        {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new(format!(
+                        "The first {OTHER_COMPUTER} you connect will be remembered."
+                    ))
+                    .weak()
+                    .small(),
+                );
+            });
         } else {
-            ui.horizontal(|ui| {
-                heading(ui, &format!("{} selected", item_count(self.queued.len())));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            can_choose,
-                            egui::Button::new("Add items…").frame_when_inactive(false),
-                        )
-                        .clicked()
-                    {
-                        self.open_picker(ui.ctx());
-                    }
-                });
-            });
-            let mut remove = None;
-            let row_height = ui.spacing().interact_size.y;
-            let list_height = 4.0 * row_height + 3.0 * ui.spacing().item_spacing.y;
-            egui::ScrollArea::vertical()
-                .id_salt("files-to-send")
-                .max_height(list_height)
-                .min_scrolled_height(list_height)
-                .show_rows(ui, row_height, self.queued.len(), |ui, rows| {
-                    for index in rows {
-                        let path = &self.queued[index];
-                        ui.push_id(index, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if quiet_button(ui, "Remove")
-                                        .on_hover_text(format!("Remove {}", display_name(path)))
-                                        .clicked()
-                                    {
-                                        remove = Some(index);
-                                    }
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(egui::Label::new(display_name(path)).truncate())
-                                            .on_hover_text(path.display().to_string());
-                                    });
-                                });
-                            });
-                        });
-                    }
-                });
-            if let Some(index) = remove {
-                self.queued.shift_remove_index(index);
-            }
-            let count = self.queued.len();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let send_label = format!("Send to {OTHER_COMPUTER}");
-                if primary_button(ui, &send_label, ready && count > 0 && can_choose).clicked()
-                    && self.send(self.queued.iter().cloned().collect())
-                {
-                    self.queued.clear();
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if self.incoming.is_some() {
-                        ui.weak("Review the incoming transfer first.");
-                    } else if !paired && count > 0 {
-                        ui.weak("Waiting for the other computer.");
-                    }
-                });
-            });
-        }
-        if !self.last_sent.is_empty() && !self.sending && !self.receiving {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        ready && can_choose,
-                        egui::Button::new("Retry last transfer"),
-                    )
-                    .on_hover_text(
-                        "Use the same save folder on the other computer to reuse saved progress.",
-                    )
-                    .clicked()
-                {
-                    self.send(self.last_sent.clone());
-                }
-                if !paired {
-                    ui.weak("Reconnect to retry.");
-                }
-            });
+            self.save_folder_ui(ui, frame);
         }
     }
 
-    fn transfer_prompt(&self, dragging: bool) -> (String, String) {
-        let send = format!("Send to {OTHER_COMPUTER}");
-        if dragging {
-            return (
-                "Drop files and folders".into(),
-                "Review the selection before sending.".into(),
+    fn drop_area(&mut self, ui: &mut Ui, frame: &eframe::Frame, height: f32, dragging: bool) {
+        let width = ui.available_width();
+        let stack = width < 344.;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+        drop_outline(ui, rect, dragging);
+        let actions = if stack { 90. } else { 40. };
+        let image_height = (height - actions - 98.).clamp(0., 116.);
+        let image_height = if image_height < 52. { 0. } else { image_height };
+        let content = image_height + 52. + actions;
+        let ui = &mut ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Center)),
+        );
+        ui.add_space(((height - content) / 2.).max(0.));
+        if image_height > 0. {
+            let size = vec2(image_height * 1.375, image_height);
+            ui.image((self.artwork.id(), size));
+        }
+        let title = if dragging {
+            "Release to add items"
+        } else {
+            "Drop files or folders here"
+        };
+        ui.label(emphasis(title).size(if width >= 400. { 23. } else { 19. }));
+        ui.add_space(10.);
+        if stack {
+            self.source_buttons(ui, frame, false);
+        } else {
+            let row = 2. * CHOOSE_WIDTH + ui.spacing().item_spacing.x;
+            ui.allocate_ui_with_layout(
+                vec2(row, 40.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    self.source_buttons(ui, frame, false);
+                },
             );
         }
-        match self.pairing {
-            Pairing::Paired => (
-                send,
-                "Drop files here or choose them below. Incoming transfers appear here too.".into(),
-            ),
-            Pairing::Preparing(LinkStatus::Authorizing) => (
-                "Allow USB access".into(),
-                "Approve usb-ncm in Ubuntu’s dialog to continue.".into(),
-            ),
-            Pairing::Preparing(LinkStatus::Checking | LinkStatus::Starting) => (
-                "Setting up the cable".into(),
-                "Keep the Mac awake and unlocked.".into(),
-            ),
-            Pairing::Preparing(_) => (
-                "Waiting for a cable".into(),
-                "Connect the computers directly with a USB data or Thunderbolt cable.".into(),
-            ),
-            Pairing::Searching(_) | Pairing::PortBusy => (
-                format!("Connecting to {OTHER_COMPUTER}"),
-                "Keep USB Direct Transfer open on both computers.".into(),
-            ),
-            Pairing::WaitingForConfirmation => (
-                "Waiting for confirmation".into(),
-                "Confirm the matching code on the other computer.".into(),
-            ),
-            Pairing::Disconnecting => ("Disconnecting…".into(), String::new()),
-            _ if self.connection.as_ref().is_some_and(|r| r.attachment().is_some()) => (
-                send,
-                "Choose Connect to use this cable again.".into(),
-            ),
-            _ if self.remembered => (
-                send,
-                "Open the app on both computers and plug in the cable to reconnect.".into(),
-            ),
-            _ => (
-                send,
-                "Open the app on both computers. The first computer you connect by cable will be remembered.".into(),
-            ),
+    }
+
+    fn source_buttons(&mut self, ui: &mut Ui, frame: &eframe::Frame, adding: bool) {
+        let (files, folders) = if adding {
+            ("Add files", "Add folders")
+        } else {
+            ("Choose files", "Choose folders")
+        };
+        ui.add_enabled_ui(!self.picker.is_open(), |ui| {
+            let mut choices = [
+                (Pick::Files, Icon::File, files, FILES),
+                (Pick::Folders, Icon::Folder, folders, FOLDERS),
+            ];
+            if ui.layout().main_dir() == egui::Direction::RightToLeft {
+                choices.reverse();
+            }
+            for (kind, glyph, label, shortcut) in choices {
+                let button = ui
+                    .scope(|ui| {
+                        let (glyph, min_size) = if adding {
+                            ui.spacing_mut().icon_spacing = 4.;
+                            ui.spacing_mut().button_padding.x = 6.;
+                            ui.visuals_mut().widgets.inactive.fg_stroke.color =
+                                ui.visuals().hyperlink_color;
+                            (Icon::Plus, vec2(0., 32.))
+                        } else {
+                            if kind == Pick::Files {
+                                primary_style(ui);
+                            }
+                            (glyph, vec2(CHOOSE_WIDTH, 40.))
+                        };
+                        icon_button(ui, glyph, label, min_size, !adding)
+                    })
+                    .inner;
+                if button
+                    .on_hover_text(ui.ctx().format_shortcut(&shortcut))
+                    .clicked()
+                {
+                    self.open_picker(frame, kind);
+                }
+            }
+        });
+    }
+
+    fn review_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame, bottom: f32, dragging: bool) {
+        let title = item_count(self.queued.len());
+        let compact = ui.available_width() < 405.;
+        let title = if compact {
+            title
+        } else {
+            format!("{title} selected")
+        };
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.label(emphasis(title).size(if compact { 15. } else { 17. }));
+            },
+            |ui| self.source_buttons(ui, frame, true),
+        );
+        let height = bottom - ui.cursor().top() - 56.;
+        let mut remove = None;
+        item_list(
+            ui,
+            "files-to-send",
+            self.queued.len(),
+            height,
+            dragging,
+            |ui, index| {
+                let (path, item) = self.queued.get_index(index).unwrap();
+                let name = display_name(path);
+                let preview = item.preview.get().copied();
+                let kind = match preview {
+                    Some(Preview::File(_)) => SourceKind::File,
+                    Some(Preview::Folder) => SourceKind::Folder,
+                    None => item.kind,
+                };
+                let parent = path.parent().filter(|_| item.show_parent);
+                let (_, clicked) = egui::Sides::new().height(ROW).shrink_left().show(
+                    ui,
+                    |ui| {
+                        file_icon(ui, &name, kind);
+                        if let Some(parent) = parent {
+                            ui.vertical(|ui| {
+                                ui.add_space(6.);
+                                file_label(ui, &name, TextStyle::Body);
+                                ui.add_space(2.);
+                                file_label(ui, &parent.to_string_lossy(), TextStyle::Small);
+                            })
+                            .response
+                        } else {
+                            file_label(ui, &name, TextStyle::Body)
+                        }
+                        .on_hover_text(path.display().to_string());
+                    },
+                    |ui| {
+                        let label = if parent.is_some() {
+                            format!("Remove {}", path.display())
+                        } else {
+                            format!("Remove {name}")
+                        };
+                        let clicked = icon_only(ui, Icon::Close, &label, 32.).clicked();
+                        if kind == SourceKind::Folder {
+                            ui.label(RichText::new("Folder").weak().small());
+                        } else if let Some(Preview::File(bytes)) = preview {
+                            ui.label(RichText::new(size(bytes)).weak().small());
+                        }
+                        clicked
+                    },
+                );
+                if clicked {
+                    remove = Some(index);
+                }
+            },
+        );
+        if let Some(index) = remove {
+            self.queued.shift_remove_index(index);
+            self.mark_duplicate_names();
+        }
+        ui.add_space(6.);
+        let ready = !self.queued.is_empty()
+            && matches!(self.pairing, Pairing::Paired)
+            && !self.picker.is_open();
+        let (clear, send) = egui::Sides::new().height(42.).show(
+            ui,
+            |ui| self.queued.len() > 1 && quiet_button(ui, "Clear all").clicked(),
+            |ui| {
+                ui.add_enabled_ui(ready, |ui| {
+                    primary_style(ui);
+                    icon_button(
+                        ui,
+                        Icon::Right,
+                        &format!("Send to {OTHER_COMPUTER}"),
+                        vec2(155., 42.),
+                        true,
+                    )
+                })
+                .inner
+                .on_disabled_hover_text("Connect both computers before sending.")
+                .clicked()
+            },
+        );
+        if clear {
+            self.queued.clear();
+        } else if send {
+            self.send_selection();
         }
     }
 
     fn save_folder_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        let can_choose = self.save_dialog.is_none() && !self.receiving && !self.discarding;
+        let can_choose = !self.picker.is_open() && !self.receiving && !self.discarding;
         let name = self.destination.as_deref().map(display_name);
         if action_row(
             ui,
+            Icon::Tray,
             "Save folder",
             Some(name.as_deref().unwrap_or("Choose folder")),
             can_choose,
         )
         .on_hover_ui(|ui| {
+            ui.label("Choose where to save incoming files");
             if let Some(folder) = &self.destination {
-                ui.label(folder.display().to_string());
-            } else {
-                ui.label("Choose where incoming files are saved.");
+                ui.weak(folder.display().to_string());
             }
         })
         .clicked()
         {
-            self.choose_save_folder(frame);
+            self.open_picker(frame, Pick::Destination);
         }
     }
 
-    fn incoming_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+    fn incoming_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame, bottom: f32) {
         let Some(incoming) = &self.incoming else {
             return;
         };
-        ui.add_space(8.0);
-        heading(ui, &format!("Incoming from {OTHER_COMPUTER}"));
-        ui.weak(format!(
-            "{} · {}",
+        let summary = format!(
+            "{}  ·  {}",
             item_count(incoming.names.len()),
             size(incoming.bytes)
-        ));
-        let row_height = ui.text_style_height(&TextStyle::Body);
-        egui::ScrollArea::vertical()
-            .id_salt("incoming-files")
-            .max_height(140.0)
-            .min_scrolled_height(140.0)
-            .show_rows(ui, row_height, incoming.names.len(), |ui, range| {
-                for name in &incoming.names[range] {
-                    ui.add(egui::Label::new(name).truncate())
-                        .on_hover_text(name);
-                }
-            });
-        ui.add_space(8.0);
-        ui.separator();
+        );
+        egui::Sides::new().shrink_left().wrap().show(
+            ui,
+            |ui| ui.label(emphasis("Incoming transfer").size(17.)),
+            |ui| ui.weak(summary),
+        );
         let has_folder = self.destination.is_some();
+        let controls = if has_folder { 104. } else { 56. };
+        let height = bottom - ui.cursor().top() - controls;
+        item_list(
+            ui,
+            "incoming-files",
+            incoming.names.len(),
+            height,
+            false,
+            |ui, index| {
+                let name = &incoming.names[index];
+                ui.horizontal_centered(|ui| {
+                    file_icon(ui, name, SourceKind::Unspecified);
+                    file_label(ui, name, TextStyle::Body).on_hover_text(name);
+                });
+            },
+        );
         if has_folder {
             self.save_folder_ui(ui, frame);
         }
-        let can_respond = self.save_dialog.is_none()
+        ui.add_space(6.);
+        let can_respond = !self.picker.is_open()
             && !self.receiving
             && !self.discarding
             && matches!(self.pairing, Pairing::Paired);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if has_folder {
-                "Accept transfer"
-            } else {
-                "Choose save folder…"
-            };
-            if primary_button(ui, label, can_respond).clicked() {
-                if has_folder {
-                    self.respond_to_transfer(true);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 42.),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let label = if has_folder {
+                    "Accept transfer"
                 } else {
-                    self.choose_save_folder(frame);
+                    "Choose save folder…"
+                };
+                if ui
+                    .add_enabled_ui(can_respond, |ui| {
+                        primary_style(ui);
+                        icon_button(
+                            ui,
+                            if has_folder { Icon::Tray } else { Icon::Folder },
+                            label,
+                            vec2(152., 42.),
+                            true,
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if has_folder {
+                        self.respond_to_transfer(true);
+                    } else {
+                        self.open_picker(frame, Pick::Destination);
+                    }
                 }
-            }
-            if ui
-                .add_enabled(
-                    can_respond,
-                    egui::Button::new("Decline").frame_when_inactive(false),
-                )
-                .clicked()
-            {
-                self.respond_to_transfer(false);
-            }
-            if self.receiving {
-                ui.spinner();
-            }
-        });
+                if ui
+                    .add_enabled(
+                        can_respond,
+                        egui::Button::new("Decline").frame_when_inactive(false),
+                    )
+                    .clicked()
+                {
+                    self.respond_to_transfer(false);
+                }
+                if self.receiving {
+                    ui.spinner();
+                }
+            },
+        );
     }
 
-    fn transfer_ui(&mut self, ui: &mut Ui) {
-        if self.sending || self.receiving {
-            self.active_transfer_ui(ui);
+    fn transfer_result_banner(&mut self, ui: &mut Ui) {
+        let Some(result) = &self.result else {
             return;
-        }
-        let (title, summary) = match &self.result {
-            None => return,
-            Some(TransferResult::Canceled) => ("Transfer canceled", None),
-            Some(TransferResult::Completed { receiving, summary }) => (
-                if *receiving {
-                    "Transfer received"
-                } else {
-                    "Transfer sent"
-                },
-                Some(summary),
-            ),
         };
-        let dismiss = ui
-            .scope(|ui| {
-                let dismiss = ui
-                    .horizontal(|ui| {
-                        let color = if summary.is_some() {
-                            success_color(ui)
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        ui.colored_label(color, RichText::new(title).strong());
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            quiet_button(ui, "Dismiss").clicked()
-                        })
-                        .inner
-                    })
-                    .inner;
-                if let Some(summary) = summary {
-                    if (!summary.renamed.is_empty()
-                        || !summary.skipped.is_empty()
-                        || summary.additional_renamed > 0
-                        || summary.additional_skipped > 0)
-                        && quiet_button(ui, "Renamed and skipped items…").clicked()
-                    {
-                        self.detail = Some(Detail::TransferResult);
+        let compact = ui.available_width() < 405.;
+        let (title, received, summary) = match result {
+            TransferResult::Canceled => ("Transfer canceled", false, None),
+            TransferResult::Completed { saved_to, summary } => {
+                let title = match (saved_to.is_some(), compact) {
+                    (true, true) => "Received",
+                    (true, false) => "Transfer received",
+                    (false, true) => "Sent",
+                    (false, false) => "Transfer sent",
+                };
+                (title, saved_to.is_some(), Some(summary))
+            }
+        };
+        let has_details = summary.is_some_and(|summary| {
+            !summary.renamed.is_empty()
+                || !summary.skipped.is_empty()
+                || summary.additional_renamed > 0
+                || summary.additional_skipped > 0
+        });
+        let (_, (dismiss, details, open_folder)) =
+            egui::Sides::new().height(40.).shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    if summary.is_some() {
+                        let color = success_color(ui);
+                        icon(ui, Icon::Check, 18., color);
+                        ui.colored_label(color, emphasis(title));
+                    } else {
+                        ui.weak(title);
                     }
-                } else if !matches!(self.pairing, Pairing::Paired) {
-                    ui.weak("Reconnect to retry. The receiver rechecks any saved data.");
-                }
-                dismiss
-            })
-            .inner;
-        if dismiss {
+                },
+                |ui| {
+                    if compact {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        ui.spacing_mut().button_padding.x = 5.;
+                    }
+                    let dismiss = icon_only(ui, Icon::Close, "Dismiss", 32.).clicked();
+                    let open = received && quiet_button(ui, "Open folder").clicked();
+                    let details = has_details
+                        && quiet_button(ui, "Details")
+                            .on_hover_text("Renamed and skipped items")
+                            .clicked();
+                    (dismiss, details, open)
+                },
+            );
+        if details {
+            self.detail = Some(Detail::TransferResult);
+        } else if open_folder {
+            self.open_received_folder(ui.ctx());
+        } else if dismiss {
             self.result = None;
         }
-    }
-
-    fn active_transfer_ui(&mut self, ui: &mut Ui) {
-        let stopping = matches!(self.pairing, Pairing::Disconnecting);
-        let title = if stopping {
-            "Stopping transfer…"
-        } else {
-            match &self.progress {
-                Some(progress) if progress.receiving => "Receiving files",
-                Some(_) => "Sending files",
-                None if self.receiving => "Preparing download…",
-                None if self.awaiting_approval => "Waiting for approval…",
-                None => "Preparing transfer…",
-            }
-        };
-        let cancel = ui
-            .horizontal(|ui| {
-                heading(ui, title);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled(
-                        matches!(self.pairing, Pairing::Paired),
-                        egui::Button::new("Cancel transfer"),
-                    )
-                    .on_hover_text("Stops the current transfer and ends pairing.")
-                    .clicked()
-                })
-                .inner
-            })
-            .inner;
-        if cancel {
-            self.cancel_transfer();
-        }
-        if stopping {
-            activity_bar(ui, title, false);
-        } else if let Some(progress) = &self.progress {
-            transfer_progress(ui, progress);
-        } else if self.receiving {
-            preparation_bar(ui, self.download_preparation, title, true);
-        } else {
-            preparation_bar(ui, self.preparation, title, !self.awaiting_approval);
-        }
-        ui.add_space(12.0);
     }
 
     fn error_ui(&mut self, ui: &mut Ui) {
         let Some(error) = &self.error else {
             return;
         };
-        let dismiss = ui
-            .scope(|ui| {
-                let dismiss = ui
-                    .horizontal(|ui| {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            RichText::new("Needs attention").strong(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            quiet_button(ui, "Dismiss").clicked()
-                        })
-                        .inner
-                    })
-                    .inner;
-                ui.label(
-                    if error.starts_with("No ready direct USB or Thunderbolt interface") {
-                        "Reconnect the cable, then check Connection diagnostics in Settings."
-                    } else if error
-                        .starts_with("Cable session ended or the peer stopped responding")
-                    {
-                        "The cable connection ended. Reconnect the cable and keep both apps open."
-                    } else {
-                        error
-                    },
-                );
-                dismiss
-            })
-            .inner;
+        let message = if error.starts_with("No ready direct USB or Thunderbolt interface") {
+            "Reconnect the cable, then check Connection diagnostics in Settings."
+        } else if error == "The peer declined the batch." {
+            "The other computer declined the transfer."
+        } else if error == "The sender could not prepare the batch." {
+            "The other computer couldn’t prepare the files."
+        } else {
+            error
+        };
+        let (_, dismiss) = egui::Sides::new().shrink_left().wrap().show(
+            ui,
+            |ui| ui.colored_label(ui.visuals().error_fg_color, message),
+            |ui| icon_only(ui, Icon::Close, "Dismiss error", 32.).clicked(),
+        );
         if dismiss {
             self.error = None;
         }
     }
 
     fn settings_ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        heading(ui, "Receiving");
-        self.save_folder_ui(ui, frame);
-        let saved =
-            (!self.saved.is_empty() && !self.loading_pending).then(|| self.saved.len().to_string());
-        if action_row(ui, "Saved transfers", saved.as_deref(), true).clicked() {
-            self.detail = Some(Detail::SavedTransfers);
-        }
-        ui.add_space(20.0);
-        heading(ui, "Connection");
-        if action_row(ui, "Connection diagnostics", None, true).clicked() {
-            self.detail = Some(Detail::Connection);
-        }
-        if self.remembered || self.storage_error.is_some() {
-            let name = if self.remembered {
-                OTHER_COMPUTER
-            } else {
-                "Unavailable"
-            };
-            if action_row(ui, "Remembered computer", Some(name), true).clicked() {
-                self.detail = Some(Detail::Remembered);
+        settings_group(ui, "Receiving", |ui| {
+            self.save_folder_ui(ui, frame);
+            let saved = (!self.saved.is_empty() && !self.loading_pending)
+                .then(|| self.saved.len().to_string());
+            if action_row(
+                ui,
+                Icon::History,
+                "Interrupted transfers",
+                saved.as_deref(),
+                true,
+            )
+            .clicked()
+            {
+                self.detail = Some(Detail::SavedTransfers);
             }
-        }
-        let pairing = if self.interface_text.trim().is_empty() && self.peer_text.trim().is_empty() {
-            "Automatic"
-        } else {
-            "Custom"
-        };
-        if action_row(ui, "Manual pairing", Some(pairing), true).clicked() {
-            self.detail = Some(Detail::ManualPairing);
-        }
+        });
+        ui.add_space(14.0);
+        settings_group(ui, "Connection", |ui| {
+            if action_row(ui, Icon::Activity, "Connection diagnostics", None, true).clicked() {
+                self.detail = Some(Detail::Connection);
+            }
+            if self.remembered || self.storage_error.is_some() {
+                let name = if self.remembered {
+                    OTHER_COMPUTER
+                } else {
+                    "Unavailable"
+                };
+                if action_row(ui, Icon::Computer, "Remembered computer", Some(name), true).clicked()
+                {
+                    self.detail = Some(Detail::Remembered);
+                }
+            }
+            let pairing = if self.options().automatic() {
+                "Automatic"
+            } else {
+                "Manual"
+            };
+            if action_row(ui, Icon::Sliders, "Pairing mode", Some(pairing), true).clicked() {
+                self.detail = Some(Detail::ManualPairing);
+            }
+        });
     }
 
     fn detail_ui(&mut self, ctx: &egui::Context) {
@@ -827,20 +823,31 @@ impl Desktop {
         };
         let bounds = ctx.content_rect();
         let width = (bounds.width() - 60.0).min(640.0);
-        let height = (bounds.height() - 144.0).clamp(180.0, 450.0);
+        let max_height = (bounds.height() - 144.0).clamp(168.0, 450.0);
+        let height = match detail {
+            Detail::Remembered => max_height.min(176.0),
+            Detail::SavedTransfers if self.saved.is_empty() => max_height.min(110.0),
+            Detail::ManualPairing => max_height.min(280.0),
+            Detail::TransferResult => max_height.min(235.0),
+            _ => max_height,
+        };
         let modal = egui::Modal::new(egui::Id::new(("detail", detail)))
             .backdrop_color(dialog_backdrop(ctx))
             .frame(Frame::popup(&ctx.style()).inner_margin(16.0))
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.horizontal(|ui| {
-                    heading(ui, detail.title());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::Sides::new().shrink_left().wrap().show(
+                    ui,
+                    |ui| {
+                        let size = if width < 360. { 16. } else { 19. };
+                        ui.label(emphasis(detail.title()).size(size));
+                    },
+                    |ui| {
                         if quiet_button(ui, "Done").clicked() {
                             ui.close();
                         }
-                    });
-                });
+                    },
+                );
                 ui.separator();
                 ui.allocate_ui_with_layout(
                     vec2(width, height),
@@ -876,6 +883,11 @@ impl Desktop {
                     },
                 );
             });
+        // The centered area is positioned from its previous frame’s dimensions.
+        // Recalculate it immediately if the window resized while the dialog was open.
+        if modal.response.rect.center().distance(bounds.center()) > 1.0 {
+            ctx.request_discard("Recenter settings dialog");
+        }
         if modal.should_close() {
             self.detail = None;
             self.confirm_discard = None;
@@ -928,6 +940,10 @@ impl Desktop {
             return;
         };
         ui.horizontal(|ui| {
+            let compact = ui.available_width() < 344.;
+            if compact {
+                ui.spacing_mut().button_padding.x = 8.;
+            }
             ui.selectable_value(
                 &mut self.diagnostics_tab,
                 DiagnosticsTab::Overview,
@@ -941,7 +957,11 @@ impl Desktop {
             ui.selectable_value(
                 &mut self.diagnostics_tab,
                 DiagnosticsTab::Hardware,
-                "Hardware & kernel",
+                if compact {
+                    "Hardware"
+                } else {
+                    "Hardware & kernel"
+                },
             );
         });
         let list_height =
@@ -981,7 +1001,7 @@ impl Desktop {
         }
         if let Some(detail) = &self.session_detail {
             ui.separator();
-            ui.strong("Last pairing message");
+            ui.strong("Last connection message");
             ui.add(egui::Label::new(detail).selectable(true));
         }
     }
@@ -996,7 +1016,7 @@ impl Desktop {
             if ui.button("Copy report").clicked() {
                 let mut text = report.text();
                 if let Some(detail) = &self.session_detail {
-                    text.push_str(&format!("\n\nLast pairing message\n{detail}"));
+                    text.push_str(&format!("\n\nLast connection message\n{detail}"));
                 }
                 ui.ctx().copy_text(text);
                 ui.data_mut(|data| data.insert_temp(copy_id, now));
@@ -1011,14 +1031,19 @@ impl Desktop {
     }
 
     fn manual_pairing_ui(&mut self, ui: &mut Ui) {
-        ui.weak("Enter the other computer’s cable IP address on both computers if automatic pairing fails.");
+        ui.weak("Leave both fields blank for automatic pairing. Only enter a cable interface or address if automatic pairing fails.");
         if self.session.is_some() {
             ui.weak("Disconnect to change these settings.");
         }
         ui.add_enabled_ui(self.session.is_none() && !self.checking_peer, |ui| {
             let label = ui.label("Cable interface");
             if ui
-                .add(egui::TextEdit::singleline(&mut self.interface_text).hint_text("Automatic"))
+                .add(
+                    egui::TextEdit::singleline(&mut self.interface_text)
+                        .hint_text("Automatic")
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .desired_width(f32::INFINITY),
+                )
                 .labelled_by(label.id)
                 .changed()
             {
@@ -1043,6 +1068,8 @@ impl Desktop {
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.peer_text)
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .desired_width(f32::INFINITY)
                         .hint_text("Automatic discovery"),
                 )
                 .labelled_by(label.id)
@@ -1114,7 +1141,7 @@ impl Desktop {
             && !self.receiving
             && !self.discarding
             && !self.loading_pending
-            && self.save_dialog.is_none();
+            && !self.picker.is_open();
         let row_height = ui.spacing().interact_size.y;
         let list_height =
             (ui.available_height() - row_height - ui.spacing().item_spacing.y).clamp(0.0, height);
@@ -1214,18 +1241,6 @@ fn detail_line(ui: &mut Ui, line: &str) {
         .on_hover_text(line);
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-
-fn success_color(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        rgb(113, 223, 176)
-    } else {
-        rgb(20, 112, 73)
-    }
-}
-
 fn column(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     let width = ui.available_width().min(CONTENT_WIDTH);
     ui.with_layout(Layout::top_down(Align::Center), |ui| {
@@ -1236,11 +1251,11 @@ fn column(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     });
 }
 
-pub(super) fn heading(ui: &mut Ui, title: &str) {
+fn heading(ui: &mut Ui, title: &str) {
     ui.heading(RichText::new(title).strong());
 }
 
-pub(super) fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
+fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
     primary_button_with_width(ui, label, enabled, 80.0)
 }
 
@@ -1252,17 +1267,7 @@ fn primary_button_with_width(
 ) -> egui::Response {
     ui.scope(|ui| {
         if enabled {
-            let focus = ui.visuals().hyperlink_color;
-            let widgets = &mut ui.visuals_mut().widgets;
-            for (visual, fill, border) in [
-                (&mut widgets.inactive, BLUE, BLUE),
-                (&mut widgets.hovered, rgb(34, 74, 184), focus),
-                (&mut widgets.active, rgb(30, 63, 156), focus),
-            ] {
-                visual.weak_bg_fill = fill;
-                visual.bg_stroke = Stroke::new(1.0_f32, border);
-                visual.fg_stroke.color = Color32::WHITE;
-            }
+            primary_style(ui);
         }
         ui.with_layout(ui.layout().with_main_align(Align::Center), |ui| {
             ui.add_enabled(
@@ -1290,33 +1295,58 @@ fn centered_caption(ui: &Ui, text: &str, color: Color32) -> std::sync::Arc<egui:
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-pub(super) fn quiet_button(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(egui::Button::new(label).frame_when_inactive(false))
+fn quiet_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let text = RichText::new(label).text_style(TextStyle::Body);
+    ui.add(egui::Button::new(text).frame_when_inactive(false))
 }
 
-fn action_row(ui: &mut Ui, label: &str, value: Option<&str>, enabled: bool) -> egui::Response {
-    let arrow = ui.id().with(label);
-    let icon = egui::Atom::custom(arrow, vec2(14.0, 14.0));
+fn settings_group(ui: &mut Ui, label: &str, rows: impl FnOnce(&mut Ui)) {
+    ui.label(emphasis(label).size(14.).weak());
+    surface(ui, false).inner_margin(4).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        rows(ui);
+    });
+}
+
+fn action_row(
+    ui: &mut Ui,
+    glyph: Icon,
+    label: &str,
+    value: Option<&str>,
+    enabled: bool,
+) -> egui::Response {
+    let id = ui.id().with(label);
+    let arrow = id.with("arrow");
+    let leading = egui::Atom::custom(id, vec2(18., 18.));
+    let trailing = egui::Atom::custom(arrow, vec2(14., 14.));
     let row = if let Some(value) = value {
-        egui::Button::new((label, egui::Atom::grow(), RichText::new(value).weak(), icon))
+        let value = RichText::new(value)
+            .text_style(TextStyle::Body)
+            .weak()
+            .atom_shrink(true);
+        egui::Button::new((leading, label, egui::Atom::grow(), value, trailing))
     } else {
-        egui::Button::new(label).right_text(icon)
+        egui::Button::new((leading, label)).right_text(trailing)
     };
     let button = ui
         .add_enabled_ui(enabled, |ui| {
             row.frame_when_inactive(false)
                 .truncate()
-                .min_size(vec2(ui.available_width(), 38.0))
+                .min_size(vec2(ui.available_width(), 40.))
                 .atom_ui(ui)
         })
         .inner;
+    let muted = ui.visuals().weak_text_color();
+    if let Some(rect) = button.rect(id) {
+        draw_icon(ui, glyph, rect, muted);
+    }
     if let Some(rect) = button.rect(arrow) {
-        chevron(ui, rect, ui.visuals().weak_text_color());
+        draw_icon(ui, Icon::Next, rect, muted);
     }
     button.response
 }
 
-pub(super) fn dialog_backdrop(ctx: &egui::Context) -> Color32 {
+fn dialog_backdrop(ctx: &egui::Context) -> Color32 {
     Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
         128
     } else {
@@ -1324,181 +1354,113 @@ pub(super) fn dialog_backdrop(ctx: &egui::Context) -> Color32 {
     })
 }
 
-pub(super) fn chevron(ui: &Ui, rect: egui::Rect, color: Color32) {
-    let center = rect.center();
-    ui.painter().add(egui::Shape::line(
-        vec![
-            center + vec2(-2.0, -4.0),
-            center + vec2(2.0, 0.0),
-            center + vec2(-2.0, 4.0),
-        ],
-        Stroke::new(1.5_f32, color),
-    ));
-}
-
-fn transfer_icon(ui: &mut Ui, page: Page) {
-    let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::hover());
-    draw_page_icon(ui, page, rect, ui.visuals().hyperlink_color);
-}
-
-fn draw_page_icon(ui: &Ui, page: Page, rect: egui::Rect, color: Color32) {
-    let center = rect.center();
-    let scale = rect.width() / 24.0;
-    let stroke = Stroke::new((scale * 1.8).max(1.4), color);
-    let line = |points: &[(f32, f32)]| {
-        ui.painter().add(egui::Shape::line(
-            points
-                .iter()
-                .map(|&(x, y)| center + scale * vec2(x, y))
-                .collect(),
-            stroke,
-        ));
-    };
-    if page == Page::Settings {
-        line(&[(-9.0, -4.0), (9.0, -4.0)]);
-        line(&[(-9.0, 4.0), (9.0, 4.0)]);
-        line(&[(-3.0, -7.0), (-3.0, -1.0)]);
-        line(&[(4.0, 1.0), (4.0, 7.0)]);
+fn surface(ui: &Ui, dragging: bool) -> Frame {
+    let (fill, outline) = if dragging {
+        (ui.visuals().faint_bg_color, ui.visuals().hyperlink_color)
     } else {
-        line(&[(-9.0, -4.0), (9.0, -4.0), (5.0, -8.0)]);
-        line(&[(9.0, 4.0), (-9.0, 4.0), (-5.0, 8.0)]);
-    }
+        (
+            ui.visuals().window_fill,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        )
+    };
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, outline))
+        .corner_radius(12)
 }
 
-pub(super) fn item_count(count: usize) -> String {
+/// Keep both the identifiable beginning and the extension of a long name.
+fn file_label(ui: &mut Ui, name: &str, style: TextStyle) -> egui::Response {
+    let font = style.resolve(ui.style());
+    let width = ui.available_width() - 2.;
+    let text = ui.fonts_mut(|fonts| {
+        let mut measured = 0.;
+        for c in name.chars() {
+            measured += fonts.glyph_width(&font, c);
+            if measured > width {
+                break;
+            }
+        }
+        if measured <= width {
+            return name.to_owned();
+        }
+        let space = width - fonts.glyph_width(&font, '…');
+        let mut used = 0.;
+        let mut tail = name.len();
+        for (index, c) in name.char_indices().rev() {
+            let next = used + fonts.glyph_width(&font, c);
+            if next > space * 0.36 {
+                break;
+            }
+            used = next;
+            tail = index;
+        }
+        let mut head = 0;
+        for (index, c) in name[..tail].char_indices() {
+            used += fonts.glyph_width(&font, c);
+            if used > space {
+                break;
+            }
+            head = index + c.len_utf8();
+        }
+        format!("{}…{}", &name[..head], &name[tail..])
+    });
+    let text = if style == TextStyle::Small {
+        RichText::new(text).small().weak()
+    } else {
+        RichText::new(text)
+    };
+    ui.add(egui::Label::new(text).truncate())
+}
+
+fn item_list(
+    ui: &mut Ui,
+    id: &str,
+    count: usize,
+    height: f32,
+    dragging: bool,
+    mut row: impl FnMut(&mut Ui, usize),
+) {
+    surface(ui, dragging)
+        .inner_margin(egui::Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.;
+            ui.spacing_mut().scroll.floating_allocated_width = 6.;
+            let height = (height - 10.).max(ROW);
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, false])
+                .max_height(height)
+                .min_scrolled_height(height)
+                .show_rows(ui, ROW, count, |ui, range| {
+                    for index in range {
+                        ui.push_id(index, |ui| {
+                            let top = ui.cursor().top();
+                            if index > 0 {
+                                let start = ui.cursor().left() + 42.;
+                                let end = ui.max_rect().right();
+                                ui.painter().hline(
+                                    start..=end,
+                                    top,
+                                    ui.visuals().widgets.noninteractive.bg_stroke,
+                                );
+                            }
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), ROW),
+                                Layout::top_down(Align::Min),
+                                |ui| row(ui, index),
+                            );
+                        });
+                    }
+                });
+        });
+}
+
+fn item_count(count: usize) -> String {
     if count == 1 {
         "1 item".into()
     } else {
         format!("{count} items")
-    }
-}
-
-fn preparation_bar(
-    ui: &mut Ui,
-    preparation: Option<PreparationProgress>,
-    title: &str,
-    moving: bool,
-) {
-    let checking = match preparation {
-        Some(PreparationProgress::Checking { done, total }) => {
-            Some(("Checking files", done, total))
-        }
-        Some(PreparationProgress::CheckingSaved { done, total }) => {
-            Some(("Checking saved data", done, total))
-        }
-        _ => None,
-    };
-    if let Some((label, done, total)) = checking
-        && total > 0
-    {
-        let fraction = done as f64 / total as f64;
-        let percent = u128::from(done) * 100 / u128::from(total);
-        let duration = if done == 0 { 0.0 } else { 0.12 };
-        let painted =
-            ui.ctx()
-                .animate_value_with_time(ui.id().with(label), fraction as f32, duration);
-        progress_bar(ui, painted);
-        ui.weak(format!(
-            "{label} · {percent}% · {} of {}",
-            size(done),
-            size(total)
-        ));
-        return;
-    }
-
-    activity_bar(ui, title, moving);
-    if let Some(PreparationProgress::Scanning { files, bytes }) = preparation
-        && moving
-        && files > 0
-    {
-        let unit = if files == 1 { "file" } else { "files" };
-        ui.weak(format!("{files} {unit} found · {}", size(bytes)));
-    }
-}
-
-fn activity_bar(ui: &mut Ui, label: &str, moving: bool) {
-    let (track, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), PROGRESS_BAR_HEIGHT),
-        egui::Sense::hover(),
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, ui.is_enabled(), label)
-    });
-    if ui.is_rect_visible(track) {
-        let radius = PROGRESS_BAR_HEIGHT / 2.0;
-        ui.painter()
-            .rect_filled(track, radius, ui.visuals().faint_bg_color);
-        if moving {
-            let width = (track.width() * 0.24)
-                .max(PROGRESS_BAR_HEIGHT)
-                .min(track.width());
-            let time = ui.input(|input| input.time);
-            let position = (0.5 - (time * std::f64::consts::PI).cos() * 0.5) as f32;
-            let start = track.min + vec2((track.width() - width) * position, 0.0);
-            let segment = egui::Rect::from_min_size(start, vec2(width, track.height()));
-            ui.painter().rect_filled(segment, radius, BLUE);
-            ui.ctx().request_repaint();
-        }
-    }
-}
-
-fn progress_bar(ui: &mut Ui, fraction: f32) {
-    ui.scope(|ui| {
-        ui.visuals_mut().extreme_bg_color = ui.visuals().faint_bg_color;
-        ui.add(
-            egui::ProgressBar::new(fraction)
-                .desired_width(ui.available_width())
-                .desired_height(PROGRESS_BAR_HEIGHT)
-                .fill(BLUE),
-        );
-    });
-}
-
-fn transfer_progress(ui: &mut Ui, progress: &Progress) {
-    let remaining = progress.total.saturating_sub(progress.done);
-    let fraction = if remaining == 0 {
-        1.0
-    } else {
-        (progress.done as f64 / progress.total as f64) as f32
-    };
-    let percent = if remaining == 0 {
-        100
-    } else {
-        u128::from(progress.done) * 100 / u128::from(progress.total)
-    };
-    let now = Instant::now();
-    let rate = progress.rate(now);
-    if rate.is_some() {
-        ui.ctx().request_repaint_after(
-            RATE_STALE_AFTER.saturating_sub(now.duration_since(progress.sampled_at)),
-        );
-    }
-    let time = if remaining == 0 {
-        "Finishing transfer…".into()
-    } else if let Some(rate) = rate {
-        let seconds = (remaining as f64 / rate).ceil() as u64;
-        format!("About {} left", duration_label(seconds))
-    } else {
-        "Estimating time remaining…".into()
-    };
-    let painted_fraction =
-        ui.ctx()
-            .animate_value_with_time(ui.id().with(progress.started), fraction, 0.12);
-    progress_bar(ui, painted_fraction);
-    ui.strong(format!("{percent}% · {time}"));
-    let mut bytes = format!("{} of {}", size(progress.done), size(progress.total));
-    if let Some(rate) = rate {
-        bytes.push_str(&format!(" · {}/s", size(rate as u64)));
-    }
-    ui.weak(bytes);
-}
-
-fn duration_label(seconds: u64) -> String {
-    if seconds >= 3600 {
-        format!("{}h {}m", seconds / 3600, seconds / 60 % 60)
-    } else if seconds >= 60 {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{seconds}s")
     }
 }

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="176" height="128" viewBox="0 0 176 128">
+  <defs>
+    <linearGradient id="paper" x2=".35" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#ecf1ff"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".1" y2="1">
+      <stop stop-color="#89b6ff"/><stop offset="1" stop-color="#f1e6ff"/>
+    </linearGradient>
+    <linearGradient id="hill" x2="1" y2=".2">
+      <stop stop-color="#547cdd"/><stop offset="1" stop-color="#809aff"/>
+    </linearGradient>
+    <linearGradient id="back" x2=".2" y2="1">
+      <stop stop-color="#729bff"/><stop offset=".68" stop-color="#3755d7"/>
+    </linearGradient>
+    <linearGradient id="front" x2=".25" y2="1">
+      <stop stop-color="#92baff"/><stop offset=".12" stop-color="#77a5ff"/>
+      <stop offset=".67" stop-color="#4b79f7"/><stop offset="1" stop-color="#365cdb"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".15" y2="1">
+      <stop stop-color="#e2f1ff"/><stop offset=".12" stop-color="#9ec0ff"/>
+      <stop offset="1" stop-color="#2d4cbc"/>
+    </linearGradient>
+    <filter id="soft" x="-35%" y="-35%" width="170%" height="180%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+    <filter id="near" x="-35%" y="-35%" width="170%" height="180%">
+      <feGaussianBlur stdDeviation="1.6"/>
+    </filter>
+    <clipPath id="photo"><rect x="6" y="6" width="54" height="53" rx="4"/></clipPath>
+    <path id="sheet" d="M9 0H45L65 20V76Q65 85 56 85H9Q0 85 0 76V9Q0 0 9 0Z"/>
+    <path id="cover" d="M43 65Q42 58 50 58H126Q134 58 133 65L129 100Q128 108 120 108H56Q48 108 47 100Z"/>
+  </defs>
+  <ellipse cx="88" cy="110" rx="44" ry="4" fill="#274693" opacity=".18" filter="url(#soft)"/>
+  <path d="M46 95V48Q46 40 54 40H74Q78 40 82 44L87 49H122Q130 49 130 57V95Z" fill="url(#back)"/>
+  <g transform="translate(81,12) rotate(12 32 43)">
+    <use xlink:href="#sheet" fill="#263879" transform="translate(0 4)" opacity=".2" filter="url(#soft)"/>
+    <use xlink:href="#sheet" fill="url(#paper)" stroke="#d5dff4"/>
+    <path d="M45 0V12Q45 20 53 20H65Z" fill="#c6d4ef"/>
+    <path d="M12 17H30" stroke="#997bea" stroke-width="5" stroke-linecap="round"/>
+    <path d="M12 30H52M12 39H52M12 48H38" stroke="#ccd4ea" stroke-width="3.5" stroke-linecap="round"/>
+  </g>
+  <g transform="translate(30,16) rotate(-13 33 37)">
+    <rect width="66" height="75" rx="8" y="4" fill="#263879" filter="url(#soft)" opacity=".2"/>
+    <rect width="66" height="75" rx="8" fill="url(#paper)" stroke="#d5dff4"/>
+    <g clip-path="url(#photo)">
+      <rect x="6" y="6" width="54" height="53" fill="url(#sky)"/>
+      <circle cx="22" cy="21" r="6" fill="#fff0b5"/>
+      <path d="M3 52L38 24Q42 21 46 24L63 38V62H3Z" fill="#fff" opacity=".82"/>
+      <path d="M3 54L36 31Q42 27 48 30L64 41V63H3Z" fill="#7d9ef0"/>
+      <path d="M3 42L16 34Q20 31 27 34L64 52V62H3Z" fill="url(#hill)"/>
+    </g>
+  </g>
+  <use xlink:href="#cover" transform="translate(0 -2)" fill="#1e46a4" opacity=".23" filter="url(#near)"/>
+  <use xlink:href="#cover" fill="url(#front)" stroke="url(#edge)" stroke-width="1.2"/>
+  <path d="M88 94V73M78.5 82L88 72.5L97.5 82" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

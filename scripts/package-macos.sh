@@ -33,7 +33,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$prepared/Contents/MacOS"
+assets="src/bin/usb-transfer-gui/assets"
+resources="$prepared/Contents/Resources"
+icons="$scratch/Transfer.iconset"
+mkdir -p "$prepared/Contents/MacOS" "$resources" "$icons"
+install -m 644 "$assets/Inter-LICENSE.txt" "$resources/Inter-LICENSE.txt"
+# Use the same artwork in Finder and in the running app. Build both display
+# scales with macOS tools so packaging needs no additional dependencies.
+for size in 16 32 128 256 512; do
+    for scale in 1 2; do
+        pixels=$((size * scale))
+        suffix=""
+        if [[ "$scale" == 2 ]]; then suffix="@2x"; fi
+        /usr/bin/sips -z "$pixels" "$pixels" "$assets/app-icon-1024.png" \
+            --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null
+    done
+done
+/usr/bin/iconutil -c icns "$icons" -o "$resources/Transfer.icns"
 install -m 755 "$binary" "$prepared/Contents/MacOS/usb-transfer-gui"
 if [[ -n "$cli" ]]; then
     install -m 755 "$cli" "$prepared/Contents/MacOS/usb-transfer"
@@ -48,6 +64,8 @@ cat > "$prepared/Contents/Info.plist" <<PLIST
     <string>USB Direct Transfer</string>
     <key>CFBundleExecutable</key>
     <string>usb-transfer-gui</string>
+    <key>CFBundleIconFile</key>
+    <string>Transfer.icns</string>
     <key>CFBundleIdentifier</key>
     <string>local.usb-direct-transfer</string>
     <key>CFBundlePackageType</key>

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="blue" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#69adff"/>
+      <stop offset=".58" stop-color="#376bf3"/>
+      <stop offset="1" stop-color="#2c47cc"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0.1" y2="1">
+      <stop stop-color="#fff" stop-opacity=".64"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#162fa4" stop-opacity=".42"/>
+    </linearGradient>
+    <linearGradient id="back" x2=".15" y2="1">
+      <stop stop-color="#dcefff"/>
+      <stop offset=".5" stop-color="#94bbfb"/>
+      <stop offset="1" stop-color="#7799ee"/>
+    </linearGradient>
+    <linearGradient id="front" x2=".1" y2="1">
+      <stop stop-color="white"/>
+      <stop offset=".65" stop-color="#f6faff"/>
+      <stop offset="1" stop-color="#dce8ff"/>
+    </linearGradient>
+    <linearGradient id="ink" x2=".75" y2="1">
+      <stop stop-color="#4c8bff"/>
+      <stop offset="1" stop-color="#2c50d9"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+    <path id="base" d="M93 25H163C190 25 204 27 216 40S231 66 231 93V163C231 190 229 204 216 216S190 231 163 231H93C66 231 52 229 40 216S25 190 25 163V93C25 66 27 52 40 40S66 25 93 25Z"/>
+    <path id="cover" d="M59 115Q58 100 73 100H183Q198 100 197 115L192 172Q191 187 175 187H81Q65 187 64 172Z"/>
+  </defs>
+  <use href="#base" y="4" filter="url(#shadow)" fill="#091f5c" opacity=".19"/>
+  <use href="#base" fill="url(#blue)" stroke="url(#edge)" stroke-width="2"/>
+  <path d="M64 166V86Q64 70 80 70H104Q111 70 116 75L124 83H176Q192 83 192 99V166Z"
+        fill="url(#back)" stroke="#e1efff" stroke-width="1.5"/>
+  <use href="#cover" y="4" fill="#0b31a3" opacity=".35" filter="url(#shadow)"/>
+  <use href="#cover" fill="url(#front)" stroke="url(#edge)" stroke-width="1.4"/>
+  <path d="M98 130H158L144 116M158 156H98L112 170" fill="none"
+        stroke="url(#ink)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

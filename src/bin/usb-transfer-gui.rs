@@ -1,31 +1,37 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use std::future::Future;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use indexmap::IndexSet;
+use indexmap::IndexMap;
 use usb_direct_transfer::{
     Command, ConnectionMonitor, ConnectionReport, Event, LinkStatus, Options, PairingStore,
     Pending, PreparationProgress, Session, Summary, Transport, discard, pending, probe_peer,
     start_desktop,
 };
 
+#[path = "usb-transfer-gui/appearance.rs"]
+mod appearance;
 #[path = "usb-transfer-gui/picker.rs"]
 mod picker;
+#[path = "usb-transfer-gui/progress.rs"]
+mod progress;
+#[cfg(test)]
+#[path = "usb-transfer-gui/ui_tests.rs"]
+mod ui_tests;
 #[path = "usb-transfer-gui/view.rs"]
 mod view;
 
-use picker::FilePicker;
+use picker::{NativePicker, Pick, Selection, SourceKind};
 
 const TITLE: &str = "USB Direct Transfer";
 const APP_ID: &str = "usb-direct-transfer";
@@ -43,9 +49,10 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
+            .with_icon(appearance::app_icon())
             .with_decorations(true)
-            .with_inner_size([720.0, 580.0])
-            .with_min_inner_size([440.0, 480.0])
+            .with_inner_size([600.0, 460.0])
+            .with_min_inner_size([440.0, 420.0])
             .with_drag_and_drop(true),
         #[cfg(target_os = "linux")]
         event_loop_builder: gnome_window_manager(),
@@ -83,8 +90,6 @@ fn gnome_window_manager() -> Option<eframe::EventLoopBuilderHook> {
     }))
 }
 
-type SaveDialog = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
-
 struct Repaint(egui::Context);
 
 impl Wake for Repaint {
@@ -101,6 +106,7 @@ enum Background {
     PeerCheck(Result<(), String>),
     Pending(PathBuf, Result<Vec<Pending>, String>),
     Discarded(PathBuf, Result<(), String>),
+    FolderOpened(Result<(), String>),
 }
 
 struct LiveConnection {
@@ -153,6 +159,33 @@ struct Incoming {
     bytes: u64,
 }
 
+/// An optional preview of each top-level selection. A slow drive must never
+/// block the window, and no folder contents are scanned until Send.
+struct QueuedItem {
+    kind: SourceKind,
+    preview: Arc<OnceLock<Preview>>,
+    show_parent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preview {
+    File(u64),
+    Folder,
+}
+
+impl Preview {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = path.symlink_metadata().ok()?;
+        if metadata.is_dir() {
+            Some(Self::Folder)
+        } else if metadata.is_file() {
+            Some(Self::File(metadata.len()))
+        } else {
+            None
+        }
+    }
+}
+
 struct Progress {
     receiving: bool,
     started: Instant,
@@ -174,7 +207,10 @@ impl Progress {
 }
 
 enum TransferResult {
-    Completed { receiving: bool, summary: Summary },
+    Completed {
+        saved_to: Option<PathBuf>,
+        summary: Summary,
+    },
     Canceled,
 }
 
@@ -213,6 +249,7 @@ impl Reconnect {
 }
 
 struct Desktop {
+    artwork: egui::TextureHandle,
     session: Option<Session>,
     pairing: Pairing,
     store: Option<PairingStore>,
@@ -228,10 +265,9 @@ struct Desktop {
     active_transport: Option<Transport>,
     error: Option<String>,
     destination: Option<PathBuf>,
-    queued: IndexSet<PathBuf>,
-    last_sent: Vec<PathBuf>,
+    queued: IndexMap<PathBuf, QueuedItem>,
+    offered: IndexMap<PathBuf, QueuedItem>,
     incoming: Option<Incoming>,
-    sending: bool,
     awaiting_approval: bool,
     receiving: bool,
     preparation: Option<PreparationProgress>,
@@ -248,9 +284,7 @@ struct Desktop {
     connection_watch: LiveConnection,
     detail: Option<view::Detail>,
     diagnostics_tab: view::DiagnosticsTab,
-    save_dialog: Option<SaveDialog>,
-    picker: Option<FilePicker>,
-    picker_location: Option<PathBuf>,
+    picker: NativePicker,
     background_tx: Sender<Background>,
     background_rx: Receiver<Background>,
     repaint: Waker,
@@ -258,11 +292,30 @@ struct Desktop {
 
 impl Desktop {
     fn new(context: &eframe::CreationContext<'_>) -> Self {
-        view::configure_style(&context.egui_ctx);
-        let (background_tx, background_rx) = mpsc::channel();
         let store = eframe::storage_dir(APP_ID)
             .filter(|dir| cfg!(unix) && dir.is_absolute())
             .map(PairingStore::new);
+        let destination = context
+            .storage
+            .and_then(|storage| storage.get_string(DESTINATION_KEY))
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::home_dir()
+                    .map(|home| home.join("Downloads"))
+                    .filter(|p| p.is_dir())
+            });
+        let ctx = &context.egui_ctx;
+        Self::init(ctx, store, destination, LiveConnection::new(ctx))
+    }
+
+    fn init(
+        ctx: &egui::Context,
+        store: Option<PairingStore>,
+        destination: Option<PathBuf>,
+        connection_watch: LiveConnection,
+    ) -> Self {
+        let (background_tx, background_rx) = mpsc::channel();
         let (remembered, storage_error) = match store.as_ref().map(PairingStore::remembered) {
             Some(Ok(remembered)) => (remembered, None),
             Some(Err(error)) => (
@@ -272,6 +325,7 @@ impl Desktop {
             None => (false, None),
         };
         let mut app = Self {
+            artwork: appearance::configure(ctx),
             session: None,
             pairing: Pairing::Idle,
             store,
@@ -286,20 +340,10 @@ impl Desktop {
             session_detail: None,
             active_transport: None,
             error: None,
-            destination: context
-                .storage
-                .and_then(|storage| storage.get_string(DESTINATION_KEY))
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::home_dir()
-                        .map(|home| home.join("Downloads"))
-                        .filter(|p| p.is_dir())
-                }),
-            queued: IndexSet::new(),
-            last_sent: Vec::new(),
+            destination,
+            queued: IndexMap::new(),
+            offered: IndexMap::new(),
             incoming: None,
-            sending: false,
             awaiting_approval: false,
             receiving: false,
             preparation: None,
@@ -313,17 +357,15 @@ impl Desktop {
             peer_check: None,
             checking_peer: false,
             connection: None,
-            connection_watch: LiveConnection::new(&context.egui_ctx),
+            connection_watch,
             detail: None,
             diagnostics_tab: view::DiagnosticsTab::Overview,
-            save_dialog: None,
-            picker: None,
-            picker_location: None,
+            picker: NativePicker::default(),
             background_tx,
             background_rx,
-            repaint: Waker::from(Arc::new(Repaint(context.egui_ctx.clone()))),
+            repaint: Waker::from(Arc::new(Repaint(ctx.clone()))),
         };
-        app.refresh_pending(&context.egui_ctx);
+        app.refresh_pending(ctx);
         app
     }
 
@@ -409,56 +451,64 @@ impl Desktop {
                         self.refresh_pending(ctx);
                     }
                 }
-                Background::Pending(_, _) => {}
+                Background::FolderOpened(Err(message)) => self.error = Some(message),
+                Background::FolderOpened(Ok(())) | Background::Pending(_, _) => {}
             }
         }
     }
 
-    fn choose_save_folder(&mut self, frame: &eframe::Frame) {
-        let mut dialog = rfd::AsyncFileDialog::new()
-            .set_parent(frame)
-            .set_title("Choose a receive folder");
-        if let Some(path) = &self.destination {
-            dialog = dialog.set_directory(path);
-        }
-        self.save_dialog = Some(Box::pin(async move {
-            dialog
-                .pick_folder()
-                .await
-                .map(|handle| handle.path().to_path_buf())
-        }));
-    }
-
-    fn update_save_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.save_dialog else {
+    fn open_received_folder(&self, ctx: &egui::Context) {
+        let Some(TransferResult::Completed {
+            saved_to: Some(folder),
+            ..
+        }) = &self.result
+        else {
             return;
         };
-        let mut context = Context::from_waker(&self.repaint);
-        if let Poll::Ready(path) = dialog.as_mut().poll(&mut context) {
-            if let Some(path) = path {
+        // Use the actual destination from this transfer, even if Settings changed.
+        let folder = folder.clone();
+        self.background(ctx, move || {
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else if cfg!(windows) {
+                "explorer"
+            } else {
+                "xdg-open"
+            };
+            let opened = folder.is_absolute()
+                && folder.is_dir()
+                && std::process::Command::new(opener)
+                    .arg(&folder)
+                    .status()
+                    .is_ok_and(|status| status.success());
+            Background::FolderOpened(if opened {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Could not open the save folder at {}.",
+                    folder.display()
+                ))
+            })
+        });
+    }
+
+    fn open_picker(&mut self, frame: &eframe::Frame, kind: Pick) {
+        self.picker.open(frame, kind, self.destination.as_deref());
+        // Start polling even when the rest of the UI is idle.
+        self.repaint.wake_by_ref();
+    }
+
+    fn update_picker(&mut self, ctx: &egui::Context) {
+        match self.picker.poll(&self.repaint) {
+            Some(Selection::Sources(paths, kind)) => self.add_paths(paths, kind),
+            Some(Selection::Destination(path)) => {
                 self.destination = Some(path);
                 self.saved.clear();
                 self.confirm_discard = None;
                 self.refresh_pending(ctx);
             }
-            self.save_dialog = None;
+            None => {}
         }
-    }
-
-    fn open_picker(&mut self, ctx: &egui::Context) {
-        self.picker = Some(FilePicker::new(
-            ctx,
-            self.picker_location.clone(),
-            self.can_send_picked(),
-        ));
-    }
-
-    fn can_send_picked(&self) -> bool {
-        matches!(self.pairing, Pairing::Paired)
-            && self.queued.is_empty()
-            && !self.sending
-            && !self.receiving
-            && self.incoming.is_none()
     }
 
     fn forget_computer(&mut self) {
@@ -472,13 +522,75 @@ impl Desktop {
             }
             self.storage_error = None;
             self.remembered = false;
-            self.last_sent.clear();
             self.detail = None;
         }
     }
 
-    fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        self.queued.extend(paths);
+    fn add_paths(&mut self, paths: Vec<PathBuf>, kind: SourceKind) {
+        // Drops and native selections only stage items. A different connection or
+        // an incoming offer may have arrived while the dialog was open.
+        let mut previews = Vec::new();
+        for path in paths {
+            if let Some(item) = self.queued.get_mut(&path) {
+                if kind != SourceKind::Unspecified {
+                    item.kind = kind;
+                }
+                continue;
+            }
+            let preview = Arc::new(OnceLock::new());
+            if kind != SourceKind::Folder {
+                previews.push((path.clone(), Arc::downgrade(&preview)));
+            }
+            self.queued.insert(
+                path,
+                QueuedItem {
+                    kind,
+                    preview,
+                    show_parent: false,
+                },
+            );
+        }
+        self.mark_duplicate_names();
+        if self.incoming.is_none() && self.detail.is_none() {
+            self.result = None;
+        }
+        if !previews.is_empty() {
+            let repaint = self.repaint.clone();
+            thread::spawn(move || {
+                for (i, (path, slot)) in previews.into_iter().enumerate() {
+                    // A removed and re-added path gets an independent preview.
+                    if let Some(slot) = slot.upgrade()
+                        && let Some(info) = Preview::read(&path)
+                    {
+                        let _ = slot.set(info);
+                    }
+                    if i % 64 == 0 {
+                        repaint.wake_by_ref();
+                    }
+                }
+                repaint.wake_by_ref();
+            });
+        }
+        if self.incoming.is_none() {
+            self.page = Page::Transfers;
+        }
+    }
+
+    fn mark_duplicate_names(&mut self) {
+        use std::collections::hash_map::Entry;
+        let mut names: HashMap<_, &mut bool> = HashMap::new();
+        for (path, item) in &mut self.queued {
+            item.show_parent = false;
+            match names.entry(path.file_name()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(&mut item.show_parent);
+                }
+                Entry::Occupied(mut first) => {
+                    **first.get_mut() = true;
+                    item.show_parent = true;
+                }
+            }
+        }
     }
 
     fn send_command(&mut self, command: Command) -> bool {
@@ -510,13 +622,9 @@ impl Desktop {
         self.session.take();
         self.pairing = Pairing::Idle;
         self.remember_choice = None;
-        // A picker previously opened for direct sending must never send to a later peer.
-        if let Some(picker) = &mut self.picker {
-            picker.direct = false;
-        }
         self.active_transport = None;
         self.incoming = None;
-        self.sending = false;
+        self.restore_selection();
         self.receiving = false;
         self.awaiting_approval = false;
         self.preparation = None;
@@ -566,18 +674,64 @@ impl Desktop {
         }
     }
 
-    fn send(&mut self, paths: Vec<PathBuf>) -> bool {
-        if self.send_command(Command::Send(paths.clone())) {
-            self.last_sent = paths;
+    fn sending(&self) -> bool {
+        !self.offered.is_empty()
+    }
+
+    fn send_selection(&mut self) {
+        let paths = self.queued.keys().cloned().collect();
+        if self.send_command(Command::Send(paths)) {
+            self.offered = std::mem::take(&mut self.queued);
             self.error = None;
             self.result = None;
-            self.sending = true;
             self.awaiting_approval = false;
             self.preparation = None;
-            true
-        } else {
-            false
         }
+    }
+
+    fn restore_selection(&mut self) {
+        if self.sending() {
+            // Keep the original order and preview if a path was dropped again.
+            for (path, item) in self.queued.drain(..) {
+                self.offered.entry(path).or_insert(item);
+            }
+            self.queued = std::mem::take(&mut self.offered);
+            self.mark_duplicate_names();
+        }
+    }
+
+    fn session_error(&mut self, error: String) {
+        // Unplugging an idle cable can surface as a socket error on either
+        // end. Keep the technical detail in diagnostics and let the header
+        // show the new connection state without obscuring a completed transfer.
+        if error.starts_with("Cable session ended or the peer stopped responding")
+            || error.starts_with("Broken pipe (os error ")
+            || error.starts_with("Connection reset by peer (os error ")
+            || error.starts_with("Network is unreachable (os error ")
+        {
+            self.session_detail = Some(error);
+            let message = if self.sending() {
+                Some("Transfer interrupted. Reconnect and send the selection again.")
+            } else if self.receiving || self.incoming.is_some() {
+                Some("Transfer interrupted. Reconnect and ask the sender to try again.")
+            } else if matches!(self.pairing, Pairing::Paired | Pairing::Disconnecting) {
+                None
+            } else {
+                Some("Connection lost. Reconnect the cable and keep both apps open.")
+            };
+            if let Some(message) = message {
+                self.error = Some(message.into());
+            }
+        } else {
+            self.error = Some(error);
+        }
+        if self.incoming.is_none() {
+            self.restore_selection();
+            self.preparation = None;
+        }
+        self.receiving = false;
+        self.download_preparation = None;
+        self.progress = None;
     }
 
     fn respond_to_transfer(&mut self, accept: bool) {
@@ -660,7 +814,7 @@ impl Desktop {
                 } => {
                     if receiving && self.receiving {
                         self.download_preparation = Some(progress);
-                    } else if !receiving && self.sending {
+                    } else if !receiving && self.sending() {
                         self.preparation = Some(progress);
                     }
                 }
@@ -687,30 +841,23 @@ impl Desktop {
                     }
                 },
                 Event::Completed { receiving, summary } => {
-                    self.result = Some(TransferResult::Completed { receiving, summary });
+                    let saved_to = if receiving {
+                        self.destination.clone()
+                    } else {
+                        None
+                    };
+                    self.result = Some(TransferResult::Completed { saved_to, summary });
                     self.progress = None;
                     if receiving {
                         self.receiving = false;
                         self.download_preparation = None;
-                    } else {
-                        self.sending = false;
-                        self.preparation = None;
-                        self.last_sent.clear();
-                    }
-                    if receiving {
                         self.refresh_pending(ctx);
-                    }
-                }
-                Event::Error(error) => {
-                    self.error = Some(error);
-                    if self.incoming.is_none() {
-                        self.sending = false;
+                    } else {
+                        self.offered.clear();
                         self.preparation = None;
                     }
-                    self.receiving = false;
-                    self.download_preparation = None;
-                    self.progress = None;
                 }
+                Event::Error(error) => self.session_error(error),
                 Event::Disconnected => self.disconnect(ctx),
             }
         }
@@ -723,7 +870,7 @@ impl eframe::App for Desktop {
         // Process link loss before a new attachment arriving in the same frame.
         self.update_session(ctx);
         self.update_background(ctx);
-        self.update_save_dialog(ctx);
+        self.update_picker(ctx);
         let dropped: Vec<_> = ctx.input(|input| {
             input
                 .raw
@@ -733,30 +880,9 @@ impl eframe::App for Desktop {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.add_paths(dropped);
-            if self.incoming.is_none() {
-                self.page = Page::Transfers;
-            }
+            self.add_paths(dropped, SourceKind::Unspecified);
         }
         self.draw(ctx, frame);
-        // An incoming transfer or code comparison takes precedence over the picker.
-        if self.incoming.is_none() && !matches!(self.pairing, Pairing::Compare(_)) {
-            let ready = self.can_send_picked();
-            if let Some(picker) = self.picker.as_mut()
-                && let Some(paths) = picker.show(ctx, ready)
-            {
-                let picker = self.picker.take().unwrap();
-                if !paths.is_empty() {
-                    self.picker_location = Some(picker.directory().to_path_buf());
-                    if !(picker.direct && ready && self.send(paths.clone())) {
-                        self.add_paths(paths);
-                        if matches!(self.pairing, Pairing::Idle) {
-                            self.begin();
-                        }
-                    }
-                }
-            }
-        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

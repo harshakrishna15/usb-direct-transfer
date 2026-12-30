@@ -6,16 +6,26 @@ Choose files or folders on either computer. The app sends them directly to the o
 
 **Use your own computers for the first connection.** Two fresh installations trust the first compatible computer they meet over the direct cable. There is no code to enter or compare during this first connection.
 
-1. Open the updated app on both computers with **Settings → Manual pairing** set to **Automatic**.
+1. Open the updated app on both computers. Leave **Settings → Pairing mode** on **Automatic**.
 2. Connect the unlocked Mac directly to Ubuntu with a USB-C data cable or Thunderbolt cable. The apps connect and remember each other automatically. If the cable is already plugged in, just open both apps.
 3. Allow the accessory and local network access on macOS if prompted. For USB 2, Ubuntu may ask you to authorize **usb-ncm** in the system dialog. The app continues automatically.
 
 ## Send either way
 
-1. In **Transfers** on the computer with the files, click **Choose files and folders…**. Check the items and choose **Send to Mac** on Ubuntu or **Send to Ubuntu** on the Mac. You can also drop items into the app, review the list and click the same send button. Items picked before pairing are held for review.
-2. The other app shows the incoming items and size. Check the save folder and choose **Accept transfer** or **Decline**. The initial folder is Downloads when available. To change it, click **Save folder**.
+1. Click **Choose files** or **Choose folders** to browse with your system’s file picker. You can select several items or drop files and folders together into the window, even before connecting.
+2. Review the list. If two items have the same name, the app shows their folders underneath. Use **Add files** or **Add folders** to include more items, **×** to remove one, or **Clear all** to start over.
+3. Once connected, click **Send to Mac** on Ubuntu or **Send to Ubuntu** on the Mac.
+4. On the other computer, review the incoming items and total size. Click **Save folder** to change where they’ll go. The app starts with Downloads when available and remembers your choice.
+5. Click **Accept transfer** or **Decline**. After receiving, click **Open folder** to see your files.
 
-Each offer needs approval, even for remembered computers. The app encrypts transfers and verifies the received files. To retry an interrupted transfer, use the same selection and destination to reuse verified progress. The app never switches an active transfer to a different link.
+| Action | Ubuntu | macOS |
+| --- | --- | --- |
+| Choose or add files | Ctrl+O | Command+O |
+| Choose or add folders | Ctrl+Shift+O | Command+Shift+O |
+| Open Settings | Ctrl+, | Command+, |
+| Return from Settings or cancel the picker | Esc | Esc |
+
+Canceling the picker leaves the list unchanged. Each transfer needs approval, even for remembered computers. The app encrypts transfers and verifies received files. If a transfer stops, review the list and send it again to the same save folder to reuse verified progress. The receiver can see partial copies in **Settings → Interrupted transfers**. The app never switches an active transfer to a different link.
 
 ## Reconnect and forget
 
@@ -65,7 +75,7 @@ open "target/release/USB Direct Transfer.app"
 - **Settings → Connection diagnostics** shows the interfaces, recent connection changes and available addresses. `target/release/usb-transfer doctor` provides a read-only report. Neither starts a helper.
 - If a USB permission prompt is dismissed, choose **Connect** to try again. If another transfer script is using the cable, finish that transfer and stop its helper before pairing.
 - If discovery stalls, check the firewall on the cable interface. Discovery uses UDP 48394 and pairing uses TCP 48393. The temporary adapter carries only link-local IPv6 neighbor discovery, echo tests and the app’s discovery and session traffic.
-- Use **Settings → Manual pairing** only to pin an existing adapter or enter a peer address. **Reset to automatic** restores automatic cable setup.
+- Use **Settings → Pairing mode** to specify a cable interface or peer address if needed. **Reset to automatic** restores automatic cable setup.
 - The terminal app supports the same encrypted pairing with `target/release/usb-transfer pair --to "$HOME/Downloads"` on each computer. The separate Python file script uses a different, unencrypted protocol.
 
 ## Verification
