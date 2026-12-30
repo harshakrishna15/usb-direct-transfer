@@ -284,6 +284,24 @@ fn unplugging_preserves_receipts_and_explains_interrupted_transfers() {
     window.button("Open folder");
 
     window.app.pairing = Pairing::Paired;
+    window.app.incoming = Some(Incoming {
+        names: vec!["Return".into()],
+        bytes: 1024,
+    });
+    window.app.session_error(cause.into());
+    window.app.disconnect(&window.ctx);
+    assert!(window.app.result.is_none());
+    assert!(
+        window
+            .app
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("ask the sender")
+    );
+    window.click("Dismiss error");
+
+    window.app.pairing = Pairing::Paired;
     window
         .app
         .add_paths(vec!["/tmp/Trip".into()], SourceKind::Folder);

@@ -713,6 +713,9 @@ impl Desktop {
             let message = if self.sending() {
                 Some("Transfer interrupted. Reconnect and send the selection again.")
             } else if self.receiving || self.incoming.is_some() {
+                // The offer may have ended before Accept or Decline cleared
+                // the receipt from the previous transfer.
+                self.result = None;
                 Some("Transfer interrupted. Reconnect and ask the sender to try again.")
             } else if matches!(self.pairing, Pairing::Paired | Pairing::Disconnecting) {
                 None
