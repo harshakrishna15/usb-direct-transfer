@@ -35,6 +35,7 @@ CHUNK = 256 * 1024
 SYNC_INTERVAL = 64 * MIB
 RESERVE = 64 * MIB
 MAX_NAME_BYTES = 255
+MAX_SUFFIX_BYTES = 64
 PORT = 48393
 WAIT = 300
 START = ("Use an undamaged USB-C to USB-C data cable directly between the computers. "
@@ -243,16 +244,18 @@ def copy_name(name, label="", *, nested=False):
         raise ValueError("Expected one filename without a directory.")
     # Match usb-mac.pl. isprintable() alone rejects Unicode spaces such as
     # the narrow no-break space between a time and its AM/PM suffix.
-    name = "".join(c if c not in "\\:" and (c.isprintable() or unicodedata.category(c) == "Zs")
-                   else "_" for c in name)
+    name = "".join(
+        c if c not in "\\:" and (c.isprintable() or unicodedata.category(c) == "Zs") else "_"
+        for c in name
+    )
     if name.startswith(".") and not nested:
         name = "received" + name
     if not label and len(name.encode()) <= MAX_NAME_BYTES:
         return name
     suffix = "".join(Path(name).suffixes)
-    if len(suffix.encode()) > 64:
+    if len(suffix.encode()) > MAX_SUFFIX_BYTES:
         suffix = Path(name).suffix
-    if len(suffix.encode()) > 64:
+    if len(suffix.encode()) > MAX_SUFFIX_BYTES:
         suffix = ""
     budget = MAX_NAME_BYTES - len((label + suffix).encode())
     stem = name.removesuffix(suffix).encode()[:budget].decode("utf-8", errors="ignore")

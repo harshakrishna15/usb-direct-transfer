@@ -1,7 +1,7 @@
 //! Metadata for the desktop's selection, approval and transfer rows.
 use super::{
     Destination, Kind, MAX_DEPTH, MAX_ENTRIES, Manifest, Prepared, Root, display_name,
-    display_path, is_directory, is_regular, is_staging,
+    display_path, is_directory, is_regular, receiver::is_staging,
 };
 use anyhow::{Result, ensure};
 use std::{fs, path::Path};

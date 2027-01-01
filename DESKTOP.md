@@ -47,7 +47,9 @@ Canceling the picker leaves the list unchanged. Each transfer needs approval, ev
 
 **Pause queue** lets the current transfer finish and holds the rest. Choose **Resume queue** while the current transfer is still running, or **Start queue** once it finishes. **Details** shows the completed batches from that run.
 
-If a batch fails, is declined or is canceled, the queue stops. Review the unsent items and start again when ready. Reconnecting alone never sends them. The queue lasts until you quit the app. Keep the original files in place until their transfer finishes.
+If a batch fails, is declined or is canceled, the queue stops. Review the unsent items and start again when ready. Reconnecting alone never sends them. The queue lasts until you quit the app.
+
+Keep the original files in place until their transfer finishes. If you replace a file after the app scans it, the app can stop the transfer even when the new file has the same size and modification time. Review the selection and send it again to scan the current files.
 
 ## Reconnect and forget
 

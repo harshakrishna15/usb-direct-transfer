@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 const _: () = assert!(CHUNK == 1024 * 1024);
 pub(super) const MIN_BLOCK: usize = 4096;
 const SAMPLE: usize = 8192;
+const MAX_SAMPLE_TIME: Duration = Duration::from_millis(100);
 const PIPELINE_MIN: u64 = 4 * CHUNK as u64;
 const LOCAL_INTERVAL: u64 = 64 * CHUNK as u64;
 
@@ -122,7 +123,7 @@ impl WireCost {
 
     fn observe(&self, elapsed: Duration) {
         // Smooth short writes into socket buffers and bound isolated stalls.
-        let sample = elapsed.as_micros().min(100_000) as u64;
+        let sample = elapsed.min(MAX_SAMPLE_TIME).as_micros() as u64;
         self.0
             .store((self.micros() * 3 + sample) / 4, Ordering::Relaxed);
     }
@@ -147,7 +148,7 @@ impl CompressionBudget {
     fn record(&mut self, wire: &WireCost, elapsed: Duration, saved: usize) {
         // The probe already paid for encoding. Use its result now, and
         // decide how long to wait before trying another full block.
-        let cost = elapsed.as_micros().min(100_000) as u64;
+        let cost = elapsed.min(MAX_SAMPLE_TIME).as_micros() as u64;
         self.break_even_us = (cost * CHUNK as u64).div_ceil(saved as u64);
         let observed = wire.micros();
         if self.break_even_us <= observed {

@@ -1,8 +1,8 @@
 use super::{
     CHUNK, CopyProgress, Entry, FileStamp, Kind, PUBLISHED, Prepared, ReadWrite,
-    ResumeVerification, StagedFile, copy_hashed, delta, display_path, is_regular,
-    metadata_if_present, open_regular, payload, preparation_pulse, preparing_pulse, read_array,
-    read_integer, read_prepared, resume, staging_batch, sync_directory, write_integer,
+    ResumeVerification, copy_hashed, delta, display_path, is_regular, metadata_if_present,
+    open_regular, payload, preparation_pulse, preparing_pulse, read_array, read_integer,
+    read_prepared, receiver::StagedFile, resume, staging_batch, sync_directory, write_integer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ring::digest;

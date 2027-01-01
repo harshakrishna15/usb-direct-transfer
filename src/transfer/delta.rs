@@ -3,9 +3,10 @@
 //! never bytes or hashes from an unrelated local file. All offsets count
 //! original bytes, independent of compression and resume checkpoints.
 use super::{
-    CHUNK, FileStamp, Kind, Manifest, Prepared, ReadWrite, ResumeVerification, StagedFile, State,
-    hex_digest, is_regular, preparation_pulse, preparing_pulse, read_array, read_integer,
-    read_prepared, validate_local_component, write_integer,
+    CHUNK, FileStamp, Kind, Manifest, Prepared, ReadWrite, ResumeVerification, hex_digest,
+    is_regular, preparation_pulse, preparing_pulse, read_array, read_integer, read_prepared,
+    receiver::{StagedFile, State},
+    validate_local_component, write_integer,
 };
 use anyhow::{Context, Result, ensure};
 use ring::digest;

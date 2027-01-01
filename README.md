@@ -91,7 +91,8 @@ Paste the block into Mac Terminal. In the picker, hold **Command (⌘)** and cli
 ## What gets copied
 
 - The scripts stream regular files and directories directly. No ZIP or temporary archive is needed. Empty files, empty directories and **hidden contents inside selected folders** are included. Review the selection for private files such as `.env` before sending.
-- Only the selected names and their relative structure travel with the data. Two selected items with the same top-level name are numbered. A selected top-level dotfile gets a visible `received` prefix. Nested dotfiles keep their names. Nonportable names may be adjusted or refused. If two entries collide on the destination filesystem, the batch stops without replacing any existing data.
+- Only the selected names and their relative structure travel with the data. Two selected items with the same top-level name are numbered. A selected top-level dotfile gets a visible `received` prefix. Nested dotfiles keep their names.
+- Both directions preserve Unicode spaces, including the narrow space before AM or PM in Mac screenshot names. The scripts replace line breaks and text direction controls with underscores. Other nonportable names may be adjusted or refused. If two entries collide on the destination filesystem, the batch stops without replacing any existing data.
 - Symbolic links, sockets, named pipes and device nodes stop the selection. The scripts do not follow links to files outside a selected folder. Received files are private and have no execute permission. The scripts copy file bytes, without timestamps, permissions, resource forks or extended attributes.
 - The receiver checks each SHA-256 and a combined checksum of the ordered names, parent directories, sizes and file hashes. It makes the selection visible only when all checks pass. A single file can still be transferred with the same commands.
 
@@ -135,6 +136,8 @@ For a planned disconnect, wait for the save confirmation and press Ctrl+C in the
 - If the adapter name changes, put `--interface udtusb1` before `send`, `receive` or `roundtrip`, using the name the helper printed.
 
 ## Test without a Mac
+
+The [Linux workflow](https://github.com/harshakrishna15/usb-direct-transfer/actions/workflows/linux.yml) checks Rust formatting, runs Clippy and tests the app, USB helper and transfer scripts on Ubuntu. The large-file tests are opt-in.
 
 Run from the project folder as a regular user. The shell integration tests use `shasum`, Perl and local IPv6 loopback. They run the generated listener, substitute a test file chooser, Finder and a scoped loopback address, and transfer generated content only. Use `TEST_SHELL=zsh` to run them with zsh when available.
 

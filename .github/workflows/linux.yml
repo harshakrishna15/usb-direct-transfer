@@ -1,0 +1,48 @@
+name: Linux and transfer scripts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup component add --toolchain stable rustfmt clippy
+      - name: Check formatting and lint all targets
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable fmt --manifest-path usb-ncm/Cargo.toml -- --check
+          cargo +stable clippy --locked --release --all-targets --all-features -- -D warnings
+      - name: Test the desktop, CLI and USB helper
+        run: cargo +stable test --locked --release --all-features
+      - name: Test the standalone USB helper with its own lockfile
+        run: cargo +stable test --locked --release --manifest-path usb-ncm/Cargo.toml --target-dir target
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check scripts and integration test prerequisites
+        run: |
+          bash -n scripts/usb-link.sh
+          bash -n scripts/package-macos.sh
+          /usr/bin/perl -c scripts/usb-mac.pl
+          command -v shasum
+      - name: Test Python and the generated Mac listener over IPv6 loopback
+        run: python3 -B tests/test_usb_text.py -v

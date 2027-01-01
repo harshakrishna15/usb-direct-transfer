@@ -13,6 +13,17 @@ use JSON::PP qw(decode_json);
 use Socket qw(AF_INET6 SOCK_STREAM SOL_SOCKET SO_REUSEADDR AI_NUMERICHOST getaddrinfo);
 use Time::HiRes qw(stat lstat);
 
+# Match the transfer limits and units in usb-text.py.
+use constant {
+    GIB => 1024 ** 3,
+    CHUNK => 256 * 1024,
+    SYNC_INTERVAL => 64 * 1024 ** 2,
+    RESERVE => 64 * 1024 ** 2,
+    MAX_NAME_BYTES => 255,
+    MAX_SUFFIX_BYTES => 64,
+    MAX_ITEMS => 1_000_000,
+};
+
 my ($addr, $port, $id, $mode, $limit, $wait) = @ARGV;
 die "Use the command printed on Ubuntu.\n" unless @ARGV == 6 &&
     $addr =~ /\A(?:fe[89ab][0-9a-f]:[0-9a-f:]+|::1)%[a-z0-9_.-]+\z/i &&
@@ -72,7 +83,7 @@ my $unsafe_char = qr/[\\:\p{C}\p{Zl}\p{Zp}]/;
 sub check_name {
     my ($name) = @_;
     die "Invalid item name.\n" if $name eq "" || $name eq "." || $name eq ".." ||
-        $name =~ m{/} || length($name) > 255;
+        $name =~ m{/} || length($name) > MAX_NAME_BYTES;
     my $unicode = decode("UTF-8", $name, FB_CROAK | LEAVE_SRC);
     die "Invalid character in filename.\n" if $unicode =~ $unsafe_char;
 }
@@ -83,14 +94,14 @@ sub copy_name {
     my ($raw, $label) = @_;
     my $name = decode("UTF-8", $raw, FB_CROAK | LEAVE_SRC);
     $name =~ s/$unsafe_char/_/g;
-    return encode_utf8($name) if !$label && length(encode_utf8($name)) <= 255;
+    return encode_utf8($name) if !$label && length(encode_utf8($name)) <= MAX_NAME_BYTES;
     my ($stem, $suffix) = $name =~ /^([^.]+)(.*)$/s;
     ($stem, $suffix) = ($name, "") unless defined $stem;
-    if (length(encode_utf8($suffix)) > 64) {
+    if (length(encode_utf8($suffix)) > MAX_SUFFIX_BYTES) {
         ($stem, $suffix) = $name =~ /^(.*)(\.[^.]*)$/s;
-        ($stem, $suffix) = ($name, "") if length(encode_utf8($suffix)) > 64;
+        ($stem, $suffix) = ($name, "") if length(encode_utf8($suffix)) > MAX_SUFFIX_BYTES;
     }
-    chop $stem while length(encode_utf8($stem.$label.$suffix)) > 255;
+    chop $stem while length(encode_utf8($stem.$label.$suffix)) > MAX_NAME_BYTES;
     return encode_utf8($stem.$label.$suffix);
 }
 
@@ -107,7 +118,7 @@ sub scan {
         my $kind = S_ISDIR($s[2]) ? "D" : S_ISREG($s[2]) ? "F" : "";
         die "Symbolic link or special file is unsupported: $path\n" unless $kind;
         my $size = $kind eq "F" ? $s[7] : 0;
-        die "File exceeds the ".($limit / 1073741824)." GiB limit: $path\n" if $size > $limit;
+        die "File exceeds the ".($limit / GIB)." GiB limit: $path\n" if $size > $limit;
         my $base = basename($path);
         $base = "received$base" if !$parent && $base =~ /^\./;
         my $name = copy_name($base, "");
@@ -117,7 +128,7 @@ sub scan {
             $roots{$name} = 1;
         }
         check_name($name);
-        die "Choose at most 1,000,000 items.\n" if @entries >= 1000000;
+        die "Choose at most 1,000,000 items.\n" if @entries >= MAX_ITEMS;
         push @entries, [$path, $parent, $name, $kind, $size, identity(@s)];
         $total += $size;
         if ($kind eq "D") {
@@ -163,12 +174,12 @@ sub copy_bytes {
     my $sha = Digest::SHA->new(256);
     my $pending = 0;
     while ($left) {
-        my $data = take($in, $left > 262144 ? 262144 : $left);
+        my $data = take($in, $left > CHUNK ? CHUNK : $left);
         put($out, $data);
         $sha->add($data);
         $left -= length($data);
         $pending += length($data);
-        if ($saving && $pending >= 67108864) {
+        if ($saving && $pending >= SYNC_INTERVAL) {
             $out->sync or die "Disk sync failed: $!\n";
             $pending = 0;
         }
@@ -213,13 +224,13 @@ sub send_tree {
 sub receive_tree {
     my $header = take($peer, 16);
     my ($magic, $count, $total) = unpack("a4NQ>", $header);
-    die "Invalid selection.\n" unless $magic eq "UDT2" && $count && $count <= 1000000;
+    die "Invalid selection.\n" unless $magic eq "UDT2" && $count && $count <= MAX_ITEMS;
     open(my $df, "-|", "df", "-Pk", $downloads) or die $!;
     my @lines = <$df>;
     close $df or die "Unable to check Downloads space.\n";
     my $free = (split " ", $lines[-1])[3];
     die "Not enough free space in Downloads.\n" unless defined $free && $free =~ /^\d+$/ &&
-        $free * 1024 >= $total + 67108864;
+        $free * 1024 >= $total + RESERVE;
     $stage = tempdir(".usb-incoming-XXXXXXXX", DIR => $downloads, CLEANUP => 0);
     my $tree = Digest::SHA->new(256)->add($header);
     my @dirs = ("");
