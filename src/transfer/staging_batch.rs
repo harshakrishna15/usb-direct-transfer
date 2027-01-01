@@ -8,13 +8,14 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
+use sync_pool::SyncPool;
 use tempfile::NamedTempFile;
+
+mod sync_pool;
 
 pub(super) const MAX_SMALL_FILE: u64 = 64 * 1024;
 // Amortize directory syncs while bounding open handles.
 const GROUP_SIZE: usize = 64;
-const MAX_SYNC_WORKERS: usize = 16;
 
 // The checksum covers the incoming bytes. Check the file between writes too,
 // including the wait for the peer's final digest. Otherwise the next append
@@ -72,24 +73,34 @@ struct Slot<'a> {
 pub(super) struct Batch<'a> {
     pub(super) stage: &'a Path,
     slots: Vec<Slot<'a>>,
+    root_offsets: Vec<usize>,
     pending: Vec<PendingFile>,
+    sync_pool: SyncPool,
 }
 
 impl<'a> Batch<'a> {
     pub(super) fn new(stage: &'a Path, manifest: &'a Manifest) -> Self {
-        let slots = manifest
-            .entries()
-            .map(|entry| Slot {
+        let mut slots = Vec::with_capacity(manifest.roots.len());
+        let mut root_offsets = Vec::with_capacity(manifest.roots.len());
+        for root in &manifest.roots {
+            root_offsets.push(slots.len());
+            slots.extend(root.entries.iter().map(|entry| Slot {
                 entry,
                 stamp: None,
                 time_failed: false,
-            })
-            .collect();
+            }));
+        }
         Self {
             stage,
             slots,
+            root_offsets,
             pending: Vec::new(),
+            sync_pool: SyncPool::default(),
         }
+    }
+
+    pub(super) fn root_offset(&self, root: usize) -> usize {
+        self.root_offsets[root]
     }
 
     // Set the source timestamp through the verified handle, before sampling
@@ -134,7 +145,20 @@ impl<'a> Batch<'a> {
 
     // The final path must still resolve to the file we checked. The same
     // check covers a completed file recovered from a previous attempt.
-    pub(super) fn verify(&self, index: usize, path: &Path, renamed: bool) -> Result<bool> {
+    pub(super) fn verify(&self, index: usize, path: &Path) -> Result<bool> {
+        self.checked_stamp(index, path, false)?;
+        Ok(self.slots[index].time_failed)
+    }
+
+    // Only the root being renamed can change ctime. Capture its new stamp
+    // immediately so the rest of the batch and the final check stay strict.
+    pub(super) fn record_rename(&mut self, index: usize, path: &Path) -> Result<()> {
+        let moved = self.checked_stamp(index, path, true)?;
+        self.slots[index].stamp = Some(moved);
+        Ok(())
+    }
+
+    fn checked_stamp(&self, index: usize, path: &Path, renamed: bool) -> Result<FileStamp> {
         let slot = &self.slots[index];
         let stamp = slot.stamp.context("Missing verified entry")?;
         let metadata = fs::symlink_metadata(path)
@@ -154,7 +178,7 @@ impl<'a> Batch<'a> {
             "File changed after verification: {}",
             display_path(path)
         );
-        Ok(slot.time_failed)
+        Ok(now)
     }
 
     pub(super) fn add(&mut self, index: usize, target: PathBuf, temp: NamedTempFile) -> Result<()> {
@@ -200,34 +224,12 @@ impl<'a> Batch<'a> {
     }
 
     pub(super) fn flush(&mut self) -> Result<()> {
+        // An unsuccessful group must not be resubmitted by the final flush.
         let files = std::mem::take(&mut self.pending);
         if files.is_empty() {
             return Ok(());
         }
-        if files.len() == 1 {
-            files[0].file.sync_all()?;
-        } else {
-            thread::scope(|scope| -> Result<()> {
-                let mut jobs = Vec::new();
-                let workers = files.len().div_ceil(4).clamp(4, MAX_SYNC_WORKERS);
-                for group in files.chunks(files.len().div_ceil(workers)) {
-                    jobs.push(thread::Builder::new().spawn_scoped(
-                        scope,
-                        move || -> io::Result<()> {
-                            for item in group {
-                                item.file.sync_all()?;
-                            }
-                            Ok(())
-                        },
-                    )?);
-                }
-                for job in jobs {
-                    job.join()
-                        .map_err(|_| anyhow::anyhow!("File sync worker stopped"))??;
-                }
-                Ok(())
-            })?;
-        }
+        let files = self.sync_pool.sync(files)?;
 
         let mut parents = HashSet::new();
         let moved = (|| -> Result<()> {

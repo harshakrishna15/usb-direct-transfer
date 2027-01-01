@@ -216,6 +216,42 @@ pub fn start_desktop(
     store: Option<PairingStore>,
     notify: impl Fn() + Send + 'static,
 ) -> Session {
+    spawn_session(store, notify, move |control, requests, updates, store| {
+        let (stream, client, link) = network::connect(&options, &control.cancelled, |status| {
+            let event = match status {
+                network::ConnectStatus::Link(link) => Event::Link(link),
+                network::ConnectStatus::Detail(message) => Event::Status(message),
+                network::ConnectStatus::PortBusy(message) => Event::PairingPortBusy(message),
+            };
+            emit(updates, event);
+        })?;
+        control.attach(&stream)?;
+        link.finish(run(
+            (stream, client),
+            link.details(),
+            &destination,
+            requests,
+            updates,
+            &control.cancelled,
+            store.map(|store| (store, options.automatic())),
+        ))
+    })
+}
+
+// All sessions must release the control socket on error so the peer cannot
+// stay blocked waiting for a receipt after a failed transfer.
+fn spawn_session(
+    store: Option<PairingStore>,
+    notify: impl Fn() + Send + 'static,
+    worker: impl FnOnce(
+        &ConnectionControl,
+        &mpsc::Receiver<Request>,
+        &Updates,
+        Option<&PairingStore>,
+    ) -> Result<()>
+    + Send
+    + 'static,
+) -> Session {
     let (commands, requests) = CommandSender::channel(store.as_ref());
     let (send, events) = mpsc::channel();
     let updates = Updates {
@@ -225,29 +261,7 @@ pub fn start_desktop(
     let control = Arc::new(ConnectionControl::default());
     let worker_control = Arc::clone(&control);
     thread::spawn(move || {
-        let result = (|| {
-            let (stream, client, link) =
-                network::connect(&options, &worker_control.cancelled, |status| {
-                    let event = match status {
-                        network::ConnectStatus::Link(link) => Event::Link(link),
-                        network::ConnectStatus::Detail(message) => Event::Status(message),
-                        network::ConnectStatus::PortBusy(message) => {
-                            Event::PairingPortBusy(message)
-                        }
-                    };
-                    emit(&updates, event);
-                })?;
-            worker_control.attach(&stream)?;
-            link.finish(run(
-                (stream, client),
-                link.details(),
-                &destination,
-                &requests,
-                &updates,
-                &worker_control.cancelled,
-                store.as_ref().map(|store| (store, options.automatic())),
-            ))
-        })();
+        let result = worker(&worker_control, &requests, &updates, store.as_ref());
         if let Err(error) = result
             && !worker_control.cancelled.load(Ordering::Relaxed)
         {

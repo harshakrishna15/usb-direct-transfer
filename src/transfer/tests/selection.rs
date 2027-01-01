@@ -49,6 +49,25 @@ fn source_preview_and_offer_exclude_pairing_data_but_keep_ordinary_files() -> Re
 }
 
 #[test]
+fn staging_marker_protects_recovery_files_even_with_a_different_case() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("backup");
+    let recovery = root.join(STAGING_DIRECTORY.to_ascii_uppercase());
+    fs::create_dir_all(&recovery)?;
+    fs::write(recovery.join("format"), STAGING_MARKER)?;
+    let partial = recovery.join("partial");
+    fs::write(&partial, b"incomplete")?;
+    let ordinary = root.join("other").join(STAGING_DIRECTORY);
+    fs::create_dir_all(&ordinary)?;
+    fs::write(ordinary.join("format"), b"ordinary")?;
+    assert!(prepare(&[partial]).is_err());
+    let batch = prepare(&[root])?;
+    assert_eq!(batch.manifest.skipped.len(), 1);
+    assert_eq!(batch.bytes, 8);
+    Ok(())
+}
+
+#[test]
 fn a_queued_folder_rejects_changes_deep_in_the_previewed_tree() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let folder = temp.path().join("album");

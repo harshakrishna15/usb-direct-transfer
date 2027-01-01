@@ -6,7 +6,6 @@ use crate::pairing::Identity;
 use serde::Deserialize;
 use std::fs;
 use std::net::TcpListener;
-use std::sync::mpsc::Receiver;
 
 #[test]
 fn queues_session_events_before_waking_the_ui() {
@@ -22,13 +21,9 @@ fn queues_session_events_before_waking_the_ui() {
     assert!(matches!(observed.try_recv(), Ok(Event::Paired { .. })));
 }
 
-struct Endpoint {
-    commands: CommandSender,
-    events: Receiver<Event>,
-    socket: TcpStream,
-}
+type Endpoint = Session;
 
-impl Endpoint {
+impl Session {
     fn next<T>(&self, select: impl Fn(Event) -> Option<T>) -> T {
         loop {
             let event = self.events.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -49,12 +44,6 @@ impl Endpoint {
         self.commands
             .send(Command::Approve(Some(PathBuf::new())))
             .unwrap();
-    }
-}
-
-impl Drop for Endpoint {
-    fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
     }
 }
 
@@ -95,32 +84,23 @@ fn endpoint_with_notify(
     link: (network::Transport, &'static str),
     notify: impl Fn() + Send + 'static,
 ) -> Endpoint {
-    let (commands, requests) = CommandSender::channel(store.as_ref().map(|(store, _)| store));
-    let (send, events) = mpsc::channel();
-    let updates = Updates {
-        send,
-        notify: Arc::new(Mutex::new(notify)),
-    };
-    let worker_socket = socket.try_clone().unwrap();
-    thread::spawn(move || {
-        if let Err(error) = run(
-            (worker_socket, client),
-            link,
-            &to,
-            &requests,
-            &updates,
-            &AtomicBool::new(false),
-            store.as_ref().map(|(store, auto)| (store, *auto)),
-        ) {
-            emit(&updates, Event::Error(error.into()));
-        }
-        emit(&updates, Event::Disconnected);
-    });
-    Endpoint {
-        commands,
-        events,
-        socket,
-    }
+    let automatic = store.as_ref().is_some_and(|(_, auto)| *auto);
+    spawn_session(
+        store.map(|(s, _)| s),
+        notify,
+        move |control, requests, updates, store| {
+            control.attach(&socket)?;
+            run(
+                (socket, client),
+                link,
+                &to,
+                requests,
+                updates,
+                &control.cancelled,
+                store.map(|s| (s, automatic)),
+            )
+        },
+    )
 }
 
 fn loopback() -> (TcpStream, TcpStream) {
@@ -172,7 +152,7 @@ fn unplug_while_awaiting_approval_reports_connection_loss() -> Result<()> {
     sender.commands.send(Command::Send(vec![file]))?;
     receiver.next(|event| matches!(event, Event::Incoming { .. }).then_some(()));
     sender.next(|event| matches!(event, Event::AwaitingApproval(true)).then_some(()));
-    receiver.socket.shutdown(Shutdown::Both)?;
+    receiver.disconnect();
     let next = || sender.events.recv_timeout(Duration::from_secs(5));
     let event = next()?;
     assert!(
@@ -1110,6 +1090,13 @@ fn streaming_transfer_refuses_to_confirm_a_file_changed_after_verification() -> 
                 break;
             }
             Event::Disconnected => bail!("Disconnected without a verification error"),
+            _ => {}
+        }
+    }
+    loop {
+        match left.events.recv_timeout(Duration::from_secs(5))? {
+            Event::Completed { .. } => bail!("Sender reported a rejected transfer as complete"),
+            Event::Disconnected => break,
             _ => {}
         }
     }

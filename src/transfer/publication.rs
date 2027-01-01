@@ -35,13 +35,11 @@ impl Publication<'_> {
         self.duplicates.verify(&mut tick)?;
         let mut reserved = HashSet::new();
         let mut choices_by_name = HashMap::new();
-        let mut start = 0;
         for (index, root) in self.manifest.roots.iter().enumerate() {
-            let offset = start;
-            start += root.entries.len();
             if self.duplicates.roots.binary_search(&index).is_ok() {
                 continue;
             }
+            let offset = self.staging.root_offset(index);
             let staged = self.staged_roots.binary_search(&index).is_ok();
             let saved_root = if staged {
                 stage_item(stage, index)
@@ -65,7 +63,7 @@ impl Publication<'_> {
                 tick()?;
                 let path = checked_path(&saved_root, mapped)?;
                 let time_failed = match entry.kind {
-                    Kind::File { .. } => self.staging.verify(offset + i, &path, false)?,
+                    Kind::File { .. } => self.staging.verify(offset + i, &path)?,
                     Kind::Directory => {
                         let failed = self.staging.record_directory(offset + i, &path, staged)?;
                         if staged {
@@ -139,7 +137,7 @@ impl Publication<'_> {
         for group in self.staged_roots.chunks(PUBLICATION_BATCH_SIZE) {
             publish_group(
                 self.directory,
-                stage,
+                &mut self.staging,
                 &mut self.state,
                 &self.manifest.roots,
                 group,
@@ -151,24 +149,26 @@ impl Publication<'_> {
     }
 
     fn check_saved(&mut self, mut tick: impl FnMut() -> Result<()>) -> Result<()> {
-        let mut next_index = 0;
         for (index, root) in self.manifest.roots.iter().enumerate() {
             tick()?;
             let saved = self.state.published[index]
                 .as_deref()
                 .context("Missing saved name")?;
             let saved_root = self.directory.join(saved);
-            let moved = self.staged_roots.binary_search(&index).is_ok();
+            let offset = self.staging.root_offset(index);
             let duplicate = self.duplicates.roots.binary_search(&index).is_ok();
-            for (entry, mapped) in root.entries.iter().zip(&self.state.paths[index]) {
+            for (i, (entry, mapped)) in root
+                .entries
+                .iter()
+                .zip(&self.state.paths[index])
+                .enumerate()
+            {
                 if !duplicate {
                     tick()?;
                     let mut path = saved_root.clone();
                     path.extend(mapped);
-                    self.staging
-                        .verify(next_index, &path, moved && mapped.is_empty())?;
+                    self.staging.verify(offset + i, &path)?;
                 }
-                next_index += 1;
                 let original_name = entry
                     .relative
                     .last()
@@ -210,16 +210,18 @@ fn unclaimed_name(
 
 pub(super) fn publish_group(
     directory: &Path,
-    stage: &Path,
+    staging: &mut staging_batch::Batch<'_>,
     state: &mut State,
     roots: &[Root],
     indices: &[usize],
     mut tick: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    let stage = staging.stage;
     let mut moved = false;
     let published = (|| -> Result<()> {
         for &index in indices {
             let root = &roots[index];
+            let offset = staging.root_offset(index);
             let source = stage_item(stage, index);
             let mut choices = None;
             loop {
@@ -229,9 +231,11 @@ pub(super) fn publish_group(
                         .as_deref()
                         .context("Missing destination in the publication journal")?,
                 );
+                staging.verify(offset, &source)?;
                 match rename_noreplace(&source, &destination) {
                     Ok(()) => {
                         moved = true;
+                        staging.record_rename(offset, &destination)?;
                         break;
                     }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

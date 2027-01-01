@@ -334,9 +334,11 @@ fn resumed_publication_preserves_already_published_item() -> Result<()> {
     fs::write(stage_item(&stage, 0), "a")?;
     state.published = vec![Some("a.txt".into()), Some("b.txt".into())];
     write_state(&stage, &state)?;
+    let mut staging = staging_batch::Batch::new(&stage, &prepared.manifest);
+    staging.record(0, &open_regular(&stage_item(&stage, 0))?, true)?;
     let interrupted = publish_group(
         &directory,
-        &stage,
+        &mut staging,
         &mut state,
         &prepared.manifest.roots,
         &[0, 1],
@@ -375,9 +377,11 @@ fn updates_the_journal_if_a_planned_name_is_taken() -> Result<()> {
     write_state(&stage, &state)?;
     fs::write(directory.join("file.txt"), "existing")?;
 
+    let mut staging = staging_batch::Batch::new(&stage, &prepared.manifest);
+    staging.record(0, &open_regular(&stage_item(&stage, 0))?, true)?;
     publish_group(
         &directory,
-        &stage,
+        &mut staging,
         &mut state,
         &prepared.manifest.roots,
         &[0],

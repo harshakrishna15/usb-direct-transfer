@@ -504,7 +504,7 @@ pub(super) fn staging_base(to: &Path, create: bool) -> Result<(PathBuf, PathBuf)
 
 pub(super) fn is_staging(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| name == STAGING_DIRECTORY)
+        .is_some_and(|name| name.eq_ignore_ascii_case(STAGING_DIRECTORY))
         && verify_marker(path).is_ok()
 }
 
