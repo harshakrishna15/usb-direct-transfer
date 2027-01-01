@@ -1,5 +1,5 @@
 use super::{
-    CHUNK, FileIdentity, Modified, copy_hashed, display_path, hex_digest, is_digest, is_regular,
+    CHUNK, FileStamp, copy_hashed, display_path, hex_digest, is_digest, is_regular,
     metadata_if_present, no_follow, open_regular,
 };
 use anyhow::{Result, ensure};
@@ -98,9 +98,7 @@ impl Checkpoints {
         let prefix = VerifiedPrefix {
             checkpoint: verified,
             hasher,
-            length: original.len(),
-            modified: Modified::from(&original),
-            identity: FileIdentity::from(&original),
+            stamp: FileStamp::of(&original),
         };
         prefix.require_unchanged(&file.metadata()?)?;
         Ok((verified > 0).then_some(prefix))
@@ -110,17 +108,13 @@ impl Checkpoints {
 pub(super) struct VerifiedPrefix {
     pub checkpoint: usize,
     pub hasher: digest::Context,
-    length: u64,
-    modified: Modified,
-    identity: FileIdentity,
+    stamp: FileStamp,
 }
 
 impl VerifiedPrefix {
     pub(super) fn require_unchanged(&self, metadata: &Metadata) -> Result<()> {
         ensure!(
-            metadata.len() == self.length
-                && Modified::from(metadata) == self.modified
-                && FileIdentity::from(metadata) == self.identity,
+            FileStamp::of(metadata) == self.stamp,
             "Partial file changed after verification. Retry the transfer."
         );
         Ok(())

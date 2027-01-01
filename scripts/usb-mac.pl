@@ -65,12 +65,16 @@ sub identity {
     return join(":", @s[0, 1, 2, 7, 9, 10]);
 }
 
+# Match usb-text.py. Keep space separators, including nonbreaking spaces,
+# but replace control, format, line and paragraph characters in local names.
+my $unsafe_char = qr/[\\:\p{C}\p{Zl}\p{Zp}]/;
+
 sub check_name {
     my ($name) = @_;
     die "Invalid item name.\n" if $name eq "" || $name eq "." || $name eq ".." ||
-        $name =~ m{[/\\:\x00-\x1f\x7f]} || length($name) > 255;
+        $name =~ m{/} || length($name) > 255;
     my $unicode = decode("UTF-8", $name, FB_CROAK | LEAVE_SRC);
-    die "Invalid control character in filename.\n" if $unicode =~ /[\p{Cc}\p{Cf}]/;
+    die "Invalid character in filename.\n" if $unicode =~ $unsafe_char;
 }
 
 # macOS can represent a name that needs more than 255 UTF-8 bytes on
@@ -78,7 +82,7 @@ sub check_name {
 sub copy_name {
     my ($raw, $label) = @_;
     my $name = decode("UTF-8", $raw, FB_CROAK | LEAVE_SRC);
-    $name =~ s{[\\:\p{Cc}\p{Cf}]}{_}g;
+    $name =~ s/$unsafe_char/_/g;
     return encode_utf8($name) if !$label && length(encode_utf8($name)) <= 255;
     my ($stem, $suffix) = $name =~ /^([^.]+)(.*)$/s;
     ($stem, $suffix) = ($name, "") unless defined $stem;

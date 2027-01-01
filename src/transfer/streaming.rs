@@ -1,8 +1,8 @@
 use super::{
-    CHUNK, CopyProgress, Entry, FileIdentity, Kind, Modified, PUBLISHED, Prepared, ReadWrite,
-    ResumeVerification, Source, StagedFile, copy_hashed, delta, display_path, is_regular,
-    metadata_if_present, open_regular, payload, preparation_pulse, preparing_pulse, read_integer,
-    read_prepared, resume, staging_batch, sync_directory, write_integer,
+    CHUNK, CopyProgress, Entry, FileStamp, Kind, PUBLISHED, Prepared, ReadWrite,
+    ResumeVerification, StagedFile, copy_hashed, delta, display_path, is_regular,
+    metadata_if_present, open_regular, payload, preparation_pulse, preparing_pulse, read_array,
+    read_integer, read_prepared, resume, staging_batch, sync_directory, write_integer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ring::digest;
@@ -77,7 +77,6 @@ fn read_proposals(
 
 fn verify_proposals(
     batch: &Prepared,
-    entries: &[&Entry],
     offered: &[ProposedFile],
     buffer: &mut [u8],
     mut hash: impl FnMut(Option<[u8; 32]>) -> Result<[u8; 32]>,
@@ -89,12 +88,7 @@ fn verify_proposals(
         let source = batch.sources[index]
             .as_ref()
             .context("Missing source file")?;
-        let entry = entries[index];
-        let Kind::File { bytes, .. } = entry.kind else {
-            unreachable!("Resume requests were validated");
-        };
-        let mut file = open_regular(&source.path)?;
-        check_source(&file, source, bytes, entry.modified)?;
+        let mut file = source.open()?;
         let mut hasher = digest::Context::new(&digest::SHA256);
         let mut previous = 0;
         let mut verified = None;
@@ -121,7 +115,7 @@ fn verify_proposals(
             }
             previous = offset;
         }
-        check_source(&file, source, bytes, entry.modified)?;
+        source.verify_path()?;
         if let Some(prefix) = verified {
             accepted.insert(index, prefix);
         }
@@ -132,7 +126,6 @@ fn verify_proposals(
 fn verify_in_parallel(
     stream: &mut impl ReadWrite,
     batch: &Prepared,
-    entries: &[&Entry],
     offered: &[ProposedFile],
     buffer: &mut [u8],
     mut checked: impl FnMut(u64) + Send,
@@ -147,7 +140,6 @@ fn verify_in_parallel(
         thread::Builder::new().spawn_scoped(scope, move || {
             let verified = verify_proposals(
                 batch,
-                entries,
                 offered,
                 buffer,
                 |_| {
@@ -223,12 +215,11 @@ pub(super) fn send(
     }
     let mut buffer = vec![0; CHUNK];
     let mut accepted = if resume.parallel && !offered.is_empty() {
-        verify_in_parallel(stream, batch, &entries, &offered, &mut buffer, checked)?
+        verify_in_parallel(stream, batch, &offered, &mut buffer, checked)?
     } else {
         let mut next_pulse = Instant::now() + Duration::from_secs(1);
         verify_proposals(
             batch,
-            &entries,
             &offered,
             &mut buffer,
             |expected| expected.context("Missing saved checksum"),
@@ -274,8 +265,7 @@ pub(super) fn send(
         let source = batch.sources[index]
             .as_ref()
             .context("Missing source file")?;
-        let mut file = open_regular(&source.path)?;
-        check_source(&file, source, bytes, entry.modified)?;
+        let mut file = source.open()?;
         let (offset, mut hasher) = if let Some(prefix) = prefix {
             file.seek(SeekFrom::Start(prefix.bytes))?;
             (prefix.bytes, prefix.hasher)
@@ -292,7 +282,7 @@ pub(super) fn send(
                 copy.copying(index, offset, &mut progress),
             )
             .with_context(|| format!("Cannot copy {}", display_path(&source.path)))?;
-        check_source(&file, source, bytes, entry.modified)?;
+        source.verify_path()?;
         output.wire.write_all(hasher.finish().as_ref())?;
     }
     output.wire.flush()?;
@@ -300,23 +290,6 @@ pub(super) fn send(
     ensure!(
         read_prepared(stream)? == PUBLISHED,
         "Missing publication confirmation"
-    );
-    Ok(())
-}
-
-pub(super) fn check_source(
-    file: &File,
-    source: &Source,
-    bytes: u64,
-    modified: Modified,
-) -> Result<()> {
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.len() == bytes
-            && Modified::from(&metadata) == modified
-            && FileIdentity::from(&metadata) == source.identity,
-        "Source changed since the offer: {}",
-        display_path(&source.path)
     );
     Ok(())
 }
@@ -352,11 +325,8 @@ impl SavedPlan {
 }
 
 fn verify_saved_file(before: &Metadata, file: &File) -> Result<()> {
-    let after = file.metadata()?;
     ensure!(
-        after.len() == before.len()
-            && Modified::from(&after) == Modified::from(before)
-            && FileIdentity::from(&after) == FileIdentity::from(before),
+        FileStamp::of(&file.metadata()?) == FileStamp::of(before),
         "Staged data changed during verification"
     );
     Ok(())
@@ -647,12 +617,6 @@ fn receive_file(
     drop(output);
     fs::rename(part, &file.path)?;
     sync_directory(file.path.parent().context("Missing staging parent")?)
-}
-
-fn read_array<const N: usize>(stream: &mut impl Read) -> io::Result<[u8; N]> {
-    let mut value = [0; N];
-    stream.read_exact(&mut value)?;
-    Ok(value)
 }
 
 #[cfg(test)]

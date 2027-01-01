@@ -3,14 +3,14 @@
 //! never bytes or hashes from an unrelated local file. All offsets count
 //! original bytes, independent of compression and resume checkpoints.
 use super::{
-    CHUNK, FileIdentity, Kind, Manifest, Modified, Prepared, ReadWrite, ResumeVerification,
-    StagedFile, State, hex_digest, is_regular, open_regular, preparation_pulse, preparing_pulse,
-    read_integer, read_prepared, streaming::check_source, validate_local_component, write_integer,
+    CHUNK, FileStamp, Kind, Manifest, Prepared, ReadWrite, ResumeVerification, StagedFile, State,
+    hex_digest, is_regular, preparation_pulse, preparing_pulse, read_array, read_integer,
+    read_prepared, validate_local_component, write_integer,
 };
 use anyhow::{Context, Result, ensure};
 use ring::digest;
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,12 +75,6 @@ impl Request {
     fn length(self) -> u64 {
         (self.count as u64 * BLOCK).min(self.bytes)
     }
-}
-
-fn read_array<const N: usize>(wire: &mut impl Read) -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    wire.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 // Each side hashes a window in parallel with the other computer. A heartbeat
@@ -157,9 +151,7 @@ pub(super) fn send(
         let source = batch.sources[req.index]
             .as_ref()
             .context("Missing comparison source")?;
-        let mut file = open_regular(&source.path)?;
-        let modified = entries[req.index].modified;
-        check_source(&file, source, req.bytes, modified)?;
+        let mut file = source.open()?;
         let mut remaining = req.length();
         let mut full = digest::Context::new(&digest::SHA256);
         plan.insert(req.index, Blocks::default());
@@ -175,7 +167,7 @@ pub(super) fn send(
             })?;
             remaining -= len;
             if remaining == 0 {
-                check_source(&file, source, req.bytes, modified)?;
+                source.verify_path()?;
                 let hash = full.clone().finish();
                 if let Kind::File { sha256, .. } = &entries[req.index].kind
                     && !sha256.is_empty()
@@ -278,27 +270,10 @@ fn open_at(_: &File, _: &Path, _: bool) -> Result<File> {
     anyhow::bail!("Local comparison is unavailable on this platform")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    bytes: u64,
-    modified: Modified,
-    id: FileIdentity,
-}
-
-impl Stamp {
-    fn of(meta: &Metadata) -> Self {
-        Self {
-            bytes: meta.len(),
-            modified: Modified::from(meta),
-            id: FileIdentity::from(meta),
-        }
-    }
-}
-
 pub(super) struct Basis {
     base: Arc<File>,
     relative: PathBuf,
-    stamp: Stamp,
+    stamp: FileStamp,
     blocks: Blocks,
     identical: bool,
 }
@@ -318,7 +293,7 @@ impl Basis {
 
     fn verify(&self, file: &File) -> Result<()> {
         ensure!(
-            self.stamp == Stamp::of(&file.metadata()?),
+            self.stamp == FileStamp::of(&file.metadata()?),
             "Local copy changed during comparison"
         );
         Ok(())
@@ -338,7 +313,7 @@ impl Basis {
 pub(super) struct Duplicates {
     pub roots: Vec<usize>,
     files: Vec<Basis>,
-    directories: Vec<(Arc<File>, PathBuf, Stamp)>,
+    directories: Vec<(Arc<File>, PathBuf, FileStamp)>,
 }
 
 // All offered names already exist, with distinct paths and verified contents.
@@ -346,7 +321,7 @@ pub(super) struct Duplicates {
 // separate. Count direct children only and stop at the first excess entry.
 #[cfg(unix)]
 fn complete_tree(
-    dirs: &[(Arc<File>, PathBuf, Stamp)],
+    dirs: &[(Arc<File>, PathBuf, FileStamp)],
     expected: usize,
     mut tick: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
@@ -379,7 +354,7 @@ impl Duplicates {
         for (base, path, stamp) in &self.directories {
             tick()?;
             ensure!(
-                *stamp == Stamp::of(&open_at(base, path, true)?.metadata()?),
+                *stamp == FileStamp::of(&open_at(base, path, true)?.metadata()?),
                 "Existing directory changed"
             );
         }
@@ -491,7 +466,7 @@ pub(super) fn receive(
             path.extend(&entry.relative);
             if matches!(entry.kind, Kind::Directory) {
                 if let Ok(dir) = open_at(&base, &path, true) {
-                    dirs.push((base.clone(), path, Stamp::of(&dir.metadata()?)));
+                    dirs.push((base.clone(), path, FileStamp::of(&dir.metadata()?)));
                 } else {
                     all_dirs = false;
                     if entry.relative.is_empty() {
@@ -514,7 +489,7 @@ pub(super) fn receive(
             let Ok(mut local) = open_at(&base, &path, false) else {
                 continue;
             };
-            let stamp = Stamp::of(&local.metadata()?);
+            let stamp = FileStamp::of(&local.metadata()?);
             let mut basis = Basis {
                 base: base.clone(),
                 relative: path,
@@ -655,7 +630,7 @@ mod tests {
         }
         let relative = PathBuf::from("Videos/clip.mp4");
         let basis = Basis {
-            stamp: Stamp::of(&open_at(&base, &relative, false)?.metadata()?),
+            stamp: FileStamp::of(&open_at(&base, &relative, false)?.metadata()?),
             base: base.clone(),
             relative,
             blocks: Blocks::default(),

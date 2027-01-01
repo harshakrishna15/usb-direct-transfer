@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from typing import NamedTuple
 
 MIB = 1024 * 1024
@@ -240,7 +241,10 @@ def copy_name(name, label="", *, nested=False):
     """Preserve dotfiles within a folder. Keep standalone downloads visible."""
     if name in {"", ".", ".."} or "/" in name or "\0" in name:
         raise ValueError("Expected one filename without a directory.")
-    name = "".join(c if c.isprintable() and c not in "\\:" else "_" for c in name)
+    # Match usb-mac.pl. isprintable() alone rejects Unicode spaces such as
+    # the narrow no-break space between a time and its AM/PM suffix.
+    name = "".join(c if c not in "\\:" and (c.isprintable() or unicodedata.category(c) == "Zs")
+                   else "_" for c in name)
     if name.startswith(".") and not nested:
         name = "received" + name
     if not label and len(name.encode()) <= MAX_NAME_BYTES:

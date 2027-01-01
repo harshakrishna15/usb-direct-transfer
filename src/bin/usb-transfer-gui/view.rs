@@ -10,7 +10,7 @@ use eframe::egui::{
     self, Align, AtomExt as _, Color32, Frame, Layout, RichText, TextStyle, Ui, vec2,
 };
 use std::time::Duration;
-use usb_direct_transfer::{CheckState, ConnectionReport, LinkStatus};
+use usb_direct_transfer::{CheckState, ConnectionReport, LinkStatus, SessionError};
 
 const ROW: f32 = 26.;
 const ACTION_HEIGHT: f32 = 32.;
@@ -1086,31 +1086,25 @@ impl Desktop {
             return;
         };
         let waiting = !self.queue.waiting.is_empty();
-        let unreadable;
-        let message = if waiting
-            && let Some((path, _)) = error
-                .strip_prefix("Cannot read ")
-                .and_then(|s| s.rsplit_once(": "))
-        {
-            let name = display_name(std::path::Path::new(path));
-            unreadable = format!("Queue paused. Cannot read “{name}”.");
-            &unreadable
-        } else if error.starts_with("No ready direct USB or Thunderbolt interface") {
-            "Reconnect the cable, then check Connection diagnostics in Settings."
-        } else if error == "The peer declined the batch." && waiting {
-            "Transfer declined. The queue is paused."
-        } else if error == "The peer declined the batch." {
-            "The other computer declined the transfer."
-        } else if error == "The sender could not prepare the batch." {
-            "The sender could not prepare the files."
-        } else {
-            error
+        let message = match error {
+            SessionError::Unreadable { path, .. } if waiting => {
+                format!("Queue paused. Cannot read “{}”.", display_name(path))
+            }
+            SessionError::NoInterface => {
+                "Reconnect the cable, then check Connection diagnostics in Settings.".into()
+            }
+            SessionError::Declined if waiting => "Transfer declined. The queue is paused.".into(),
+            SessionError::Declined => "The other computer declined the transfer.".into(),
+            SessionError::SenderPreparationFailed => {
+                "The sender could not prepare the files.".into()
+            }
+            _ => error.to_string(),
         };
         let (_, dismiss) = egui::Sides::new().shrink_left().wrap().show(
             ui,
             |ui| {
                 let color = ui.visuals().error_fg_color;
-                if waiting && error.starts_with("Cannot read ") {
+                if waiting && matches!(error, SessionError::Unreadable { .. }) {
                     // Keep the failed item and retry controls in reach even
                     // when the source is many directories deep.
                     ui.add(
@@ -1118,7 +1112,7 @@ impl Desktop {
                             .truncate()
                             .show_tooltip_when_elided(false),
                     )
-                    .on_hover_text(error)
+                    .on_hover_text(error.to_string())
                 } else {
                     ui.colored_label(color, message)
                 }

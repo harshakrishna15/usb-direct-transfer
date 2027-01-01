@@ -386,7 +386,7 @@ fn select(scan: &Scan, options: &Options) -> Result<Selection> {
             "The peer address is outside the selected cable's subnet, or the cable has no usable address"
         );
     }
-    bail!("No ready direct USB or Thunderbolt interface. Connect the cable and run doctor.");
+    bail!(crate::SessionError::NoInterface)
 }
 
 pub fn probe_peer(options: &Options) -> Result<()> {

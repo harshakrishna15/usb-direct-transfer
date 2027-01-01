@@ -289,9 +289,7 @@ fn failed_batches_stay_at_the_front_and_reconnection_requires_a_new_start() {
     window
         .app
         .add_paths(vec!["draft".into()], SourceKind::Unspecified);
-    window
-        .app
-        .session_error("The peer declined the batch.".into());
+    window.app.session_error(SessionError::Declined);
     assert!(window.app.next_send().is_none());
     assert_eq!(window.app.queue.waiting.len(), 2);
     window.click("Dismiss error");
@@ -308,9 +306,7 @@ fn failed_batches_stay_at_the_front_and_reconnection_requires_a_new_start() {
     window
         .app
         .add_paths(vec!["new".into()], SourceKind::Unspecified);
-    window
-        .app
-        .session_error("The peer declined the batch.".into());
+    window.app.session_error(SessionError::Declined);
     assert!(window.app.next_send().is_none());
     assert_eq!(window.app.queue.waiting.len(), 1);
     assert_eq!(window.app.queue.waiting[0].len(), 1);
@@ -333,9 +329,10 @@ fn a_long_missing_path_leaves_the_queue_and_retry_controls_in_view() {
     window.app.add_paths(vec!["later".into()], SourceKind::File);
     window.click("Send all");
     window.expect_send(&[&missing]);
-    window
-        .app
-        .session_error(format!("Cannot read {missing}: No such file or directory"));
+    window.app.session_error(SessionError::Unreadable {
+        path: missing.into(),
+        cause: "No such file or directory".into(),
+    });
     assert!(window.app.next_send().is_none());
     window.button("Remove later");
     window.button("Start queue");
@@ -367,9 +364,7 @@ fn pause_finishes_only_the_current_batch_and_retry_keeps_the_rest() {
     window.expect_send(&["two"]);
     window.finish_send(Summary::default());
     window.expect_send(&["three"]);
-    window
-        .app
-        .session_error("The peer declined the batch.".into());
+    window.app.session_error(SessionError::Declined);
     assert!(
         window
             .draw(vec![])
@@ -784,7 +779,9 @@ fn unplugging_preserves_receipts_and_explains_interrupted_transfers() {
         summary: Summary::default(),
     });
     let cause = "Broken pipe (os error 32)";
-    window.app.session_error(cause.into());
+    window
+        .app
+        .session_error(SessionError::ConnectionLost(cause.into()));
     window.app.disconnect(&window.ctx);
     assert!(window.app.error.is_none());
     assert_eq!(window.app.session_detail.as_deref(), Some(cause));
@@ -792,7 +789,9 @@ fn unplugging_preserves_receipts_and_explains_interrupted_transfers() {
 
     window.app.pairing = Pairing::Paired;
     window.app.incoming = Some(incoming(vec!["Return".into()], 1024));
-    window.app.session_error(cause.into());
+    window
+        .app
+        .session_error(SessionError::ConnectionLost(cause.into()));
     window.app.disconnect(&window.ctx);
     assert!(window.app.result.is_none());
     assert!(
@@ -801,6 +800,7 @@ fn unplugging_preserves_receipts_and_explains_interrupted_transfers() {
             .error
             .as_ref()
             .unwrap()
+            .to_string()
             .contains("ask the sender")
     );
     window.click("Dismiss error");
@@ -810,7 +810,9 @@ fn unplugging_preserves_receipts_and_explains_interrupted_transfers() {
         .app
         .add_paths(vec!["/tmp/Trip".into()], SourceKind::Folder);
     window.app.offered = std::mem::take(&mut window.app.queued);
-    window.app.session_error(cause.into());
+    window
+        .app
+        .session_error(SessionError::ConnectionLost(cause.into()));
     window.app.disconnect(&window.ctx);
     assert!(
         window
@@ -818,11 +820,42 @@ fn unplugging_preserves_receipts_and_explains_interrupted_transfers() {
             .error
             .as_ref()
             .unwrap()
+            .to_string()
             .contains("send the selection again")
     );
     window.button("Remove Trip");
     window.click("Dismiss error");
     assert!(window.app.error.is_none());
+}
+
+#[test]
+fn wrapped_disconnect_restores_the_selection_and_shows_recovery_advice() {
+    let mut window = Window::new();
+    window.app.pairing = Pairing::Paired;
+    window
+        .app
+        .add_paths(vec!["Trip".into()], SourceKind::Folder);
+    window.app.send_selection();
+    window.expect_send(&["Trip"]);
+    let error = anyhow::Error::from(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "localized socket detail",
+    ))
+    .context("Sending files failed");
+    let detail = format!("{error:#}");
+    window.app.session_error(error.into());
+    window.app.disconnect(&window.ctx);
+    assert_eq!(window.app.session_detail.as_deref(), Some(detail.as_str()));
+    assert!(
+        window
+            .app
+            .error
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("send the selection again")
+    );
+    window.button("Remove Trip");
 }
 
 #[test]

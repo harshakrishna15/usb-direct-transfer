@@ -128,7 +128,7 @@ class CopyTests(unittest.TestCase):
 
     def test_rejects_unsafe_names_and_invalid_parents(self):
         names = ("", ".", "..", "../sibling", "/tmp/elsewhere", "dir/file",
-                 r"..\file", "a\0b", "a\nb", b"\xff")
+                 r"..\file", "a\0b", "a\nb", "a\u2028b", "a\u2029b", "a\u202eb", b"\xff")
         bad = [single(b"a", name) for name in names]
         bad.extend((frame((1, "missing", b"bad")), frame((0, "file", b""), (1, "inner", b""))))
         for message in bad:
@@ -700,6 +700,16 @@ ifconfig() {
         self.copy("receive", bytes(range(256)) * 3000, expected_name="-café 東京's photo-1.HEIC")
         self.assertEqual(existing.read_bytes(), b"keep")
 
+    def test_unicode_spaces_survive_mac_send_and_roundtrip(self):
+        folder = self.folder / "Project\u00a0A"
+        folder.mkdir()
+        (folder / "Screenshot 5.30\u202fPM.png").write_bytes(b"picture")
+        (folder / "東京\u3000旅行.txt").write_bytes(b"notes")
+        for mode in ("receive", "roundtrip"):
+            with self.subTest(mode=mode):
+                saved = self.batch(mode, [folder])
+                self.assertEqual(self.snapshot(saved.iterdir()), self.snapshot([folder]))
+
     def test_receive_no_extension_preserves_trailing_bytes(self):
         self.file = self.folder / "LICENSE"
         self.copy("receive", b"\xff\xfeABC\0\0\x1a\r\n\n")
@@ -710,6 +720,16 @@ ifconfig() {
         self.file = self.folder / "selected\n"
         self.copy("receive", b"correct\0", expected_name="selected_")
         self.assertEqual(neighbor.read_bytes(), b"wrong file")
+
+    def test_line_and_direction_controls_are_replaced_in_both_directions(self):
+        path = self.folder / "line\u2028break\u2029and\u202edirection.txt"
+        path.write_bytes(b"one line")
+        for mode in ("receive", "roundtrip"):
+            with self.subTest(mode=mode):
+                saved = self.batch(mode, [path])
+                suffix = "-returned" if mode == "roundtrip" else ""
+                self.assertEqual(saved.name, f"line_break_and_direction{suffix}.txt")
+                self.assertEqual(saved.read_bytes(), path.read_bytes())
 
     def test_receipt_for_executable_does_not_run_or_mark_it_executable(self):
         self.file = self.folder / "example.command"

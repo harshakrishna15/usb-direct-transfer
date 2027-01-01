@@ -1,6 +1,6 @@
 //! File bytes only. Offers, checkpoints, digests and receipts retain their
 //! existing framing. Both the wire and disk stages operate on bounded buffers.
-use super::{CHUNK, delta};
+use super::{CHUNK, delta, read_array};
 use crate::network::Usb3Speed;
 use anyhow::{Context, Result};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
@@ -34,9 +34,7 @@ fn local_boundary(total: &mut u64, bytes: usize) -> bool {
 fn synchronize(wire: &mut (impl Read + Write), bytes: u64) -> io::Result<()> {
     wire.write_all(&bytes.to_be_bytes())?;
     wire.flush()?;
-    let mut peer = [0; 8];
-    wire.read_exact(&mut peer)?;
-    if u64::from_be_bytes(peer) != bytes {
+    if u64::from_be_bytes(read_array(wire)?) != bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Block reuse offset mismatch",
@@ -172,9 +170,7 @@ fn decode(
     data: &mut [u8],
     scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let mut prefix = [0; 4];
-    wire.read_exact(&mut prefix)?;
-    let len = u32::from_be_bytes(prefix) as usize;
+    let len = u32::from_be_bytes(read_array(wire)?) as usize;
     if len == 0 {
         return wire.read_exact(data);
     }

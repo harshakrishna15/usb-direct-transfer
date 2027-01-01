@@ -1,6 +1,7 @@
 use crate::{
-    network,
+    SessionError, network,
     pairing::{self, Fingerprint, Identity, PairingStore},
+    stream::{PeerStream, ReadWrite, read_array},
     transfer,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -112,7 +113,7 @@ pub enum Event {
         receiving: bool,
         summary: Summary,
     },
-    Error(String),
+    Error(SessionError),
     Disconnected,
 }
 
@@ -220,7 +221,7 @@ pub fn start_desktop(
         if let Err(error) = result
             && !worker_control.cancelled.load(Ordering::Relaxed)
         {
-            emit(&updates, Event::Error(format!("{error:#}")));
+            emit(&updates, Event::Error(error.into()));
         }
         worker_control.close(false);
         emit(&updates, Event::Disconnected);
@@ -329,9 +330,6 @@ impl ClientCertVerifier for CableCertificate {
     }
 }
 
-trait Io: Read + Write + Send {}
-impl<T: Read + Write + Send> Io for T {}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Protocol {
     #[default]
@@ -365,7 +363,7 @@ enum PeerDetails {
 }
 
 struct Channel {
-    stream: Box<dyn Io>,
+    stream: Box<dyn ReadWrite>,
     binding: [u8; 10],
     protocol: Protocol,
     peer: Option<Fingerprint>,
@@ -473,7 +471,7 @@ fn handshake(
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
         (protocol, peer, first_cable, details) = negotiated(&conn)?;
         material = conn.export_keying_material([0; 32], label, Some(&[]))?;
-        stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
+        stream = Box::new(PeerStream(StreamOwned::new(conn, tcp))) as Box<dyn ReadWrite>;
     } else {
         let builder = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?;
@@ -493,7 +491,7 @@ fn handshake(
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
         (protocol, peer, first_cable, details) = negotiated(&conn)?;
         material = conn.export_keying_material([0; 32], label, Some(&[]))?;
-        stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
+        stream = Box::new(PeerStream(StreamOwned::new(conn, tcp))) as Box<dyn ReadWrite>;
     }
     Ok(Channel {
         stream,
@@ -553,7 +551,7 @@ enum Consent {
 }
 
 fn confirm(
-    stream: &mut impl Io,
+    stream: &mut impl ReadWrite,
     requests: &mpsc::Receiver<Command>,
     updates: &Updates,
     can_remember: bool,
@@ -570,7 +568,9 @@ fn confirm(
             }
             Ok(_) => emit(
                 updates,
-                Event::Error("Confirm the pairing code first.".into()),
+                Event::Error(SessionError::Other(
+                    "Confirm the pairing code first.".into(),
+                )),
             ),
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -579,8 +579,7 @@ fn confirm(
         }
         stream.write_all(&[local])?;
         stream.flush()?;
-        let mut peer = [0];
-        stream.read_exact(&mut peer)?;
+        let peer = read_array::<1>(stream)?;
         ensure!(
             peer[0] <= 2 || (can_remember && peer[0] == 3),
             "Invalid pairing response"
@@ -595,11 +594,10 @@ fn confirm(
     }
 }
 
-fn both(stream: &mut impl Io, local: bool) -> Result<bool> {
+fn both(stream: &mut impl ReadWrite, local: bool) -> Result<bool> {
     stream.write_all(&[u8::from(local)])?;
     stream.flush()?;
-    let mut peer = [0];
-    stream.read_exact(&mut peer)?;
+    let peer = read_array::<1>(stream)?;
     ensure!(peer[0] <= 1, "Invalid computer recognition response");
     Ok(local && peer[0] == 1)
 }
@@ -632,8 +630,7 @@ fn authorize(
         );
         stream.write_all(&peer)?;
         stream.flush()?;
-        let mut seen = [0; 32];
-        stream.read_exact(&mut seen)?;
+        let seen = read_array::<32>(stream)?;
         ensure!(
             seen == identity.fingerprint(),
             "The other app saw a different cable identity"
@@ -676,7 +673,9 @@ fn authorize(
                 };
                 emit(
                     updates,
-                    Event::Error(format!("{reason} Compare codes again next time.")),
+                    Event::Error(SessionError::Other(format!(
+                        "{reason} Compare codes again next time."
+                    ))),
                 );
             }
         }
@@ -780,10 +779,8 @@ fn receipt_excerpt(details: &[String]) -> Vec<String> {
 }
 
 fn read_frame(stream: &mut impl Read) -> Result<Frame> {
-    let mut prefix = [0; 4];
-    stream
-        .read_exact(&mut prefix)
-        .context("Cable session ended or the peer stopped responding")?;
+    let prefix =
+        read_array(stream).context("Cable session ended or the peer stopped responding")?;
     let size = u32::from_be_bytes(prefix) as usize;
     ensure!(
         (1..=MAX_FRAME).contains(&size),
@@ -864,7 +861,7 @@ fn resume_verification(
 }
 
 fn outgoing(
-    stream: &mut impl Io,
+    stream: &mut impl ReadWrite,
     offer: OutgoingOffer,
     updates: &Updates,
     protocol: Protocol,
@@ -931,7 +928,7 @@ fn outgoing(
             }
             Frame::Decline => {
                 emit(updates, Event::AwaitingApproval(false));
-                emit(updates, Event::Error("The peer declined the batch.".into()));
+                emit(updates, Event::Error(SessionError::Declined));
                 return Ok(());
             }
             _ => bail!("Unexpected response to the transfer offer"),
@@ -1044,7 +1041,7 @@ fn prepare_legacy_retry(mut batch: Prepared, updates: &Updates) -> PendingOffer 
 }
 
 fn withdraw_offer(stream: &mut impl Write, updates: &Updates, error: anyhow::Error) -> Result<()> {
-    emit(updates, Event::Error(format!("{error:#}")));
+    emit(updates, Event::Error(error.into()));
     write_frame(stream, Frame::Decline)
 }
 
@@ -1054,7 +1051,7 @@ enum IncomingOffer {
 }
 
 fn incoming(
-    stream: &mut impl Io,
+    stream: &mut impl ReadWrite,
     offer: IncomingOffer,
     destination: &Path,
     requests: &mpsc::Receiver<Command>,
@@ -1092,7 +1089,7 @@ fn incoming(
                 };
                 match Destination::open(to) {
                     Ok(to) => break to,
-                    Err(error) => emit(updates, Event::Error(format!("{error:#}"))),
+                    Err(error) => emit(updates, Event::Error(error.into())),
                 }
             }
             Ok(Command::Approve(None)) => {
@@ -1114,7 +1111,10 @@ fn incoming(
             write_frame(stream, Frame::Decline)?;
             // Keep the error associated with the incoming offer. A local
             // batch may already be preparing behind this prompt.
-            emit(updates, Event::Error("The incoming offer expired.".into()));
+            emit(
+                updates,
+                Event::Error(SessionError::Other("The incoming offer expired.".into())),
+            );
             emit(updates, Event::IncomingClosed { accepted: false });
             return Ok(true);
         }
@@ -1123,10 +1123,7 @@ fn incoming(
             match read_frame(stream)? {
                 Frame::Waiting => {}
                 Frame::Decline => {
-                    emit(
-                        updates,
-                        Event::Error("The sender could not prepare the batch.".into()),
-                    );
+                    emit(updates, Event::Error(SessionError::SenderPreparationFailed));
                     emit(updates, Event::IncomingClosed { accepted: false });
                     return Ok(true);
                 }
@@ -1219,10 +1216,7 @@ fn read_prehashed_offer(stream: &mut impl Read, updates: &Updates) -> Result<Opt
             Frame::Waiting => {}
             Frame::Offer(manifest) if !manifest.is_streaming() => return Ok(Some(manifest)),
             Frame::Decline => {
-                emit(
-                    updates,
-                    Event::Error("The sender could not prepare the batch.".into()),
-                );
+                emit(updates, Event::Error(SessionError::SenderPreparationFailed));
                 return Ok(None);
             }
             _ => bail!("Unexpected response while preparing the transfer"),
@@ -1385,11 +1379,13 @@ impl Drop for Preparation {
 // AppleUSBDeviceNCM exposes the adapter on macOS without a reliable bus
 // speed. Prefer a measured local rate. Peer reports never choose an adapter,
 // change driver settings, or override a local measurement.
-fn exchange_rate(stream: &mut dyn Io, local: network::Transport) -> io::Result<network::Transport> {
+fn exchange_rate(
+    stream: &mut dyn ReadWrite,
+    local: network::Transport,
+) -> io::Result<network::Transport> {
     stream.write_all(&local.usb_mbps().to_be_bytes())?;
     stream.flush()?;
-    let mut rate = [0; 2];
-    stream.read_exact(&mut rate)?;
+    let rate = read_array(stream)?;
     Ok(if local == network::Transport::Usb {
         network::Transport::usb_rate(u16::from_be_bytes(rate))
     } else {
@@ -1475,7 +1471,7 @@ fn run(
                 match result {
                     Ok(batch) => outgoing(&mut stream, batch, updates, protocol)?,
                     Err(error) => {
-                        emit(updates, Event::Error(format!("{error:#}")));
+                        emit(updates, Event::Error(error.into()));
                         write_frame(&mut stream, Frame::Idle)?;
                     }
                 }
@@ -1612,7 +1608,7 @@ mod tests {
                 &AtomicBool::new(false),
                 store.as_ref().map(|(store, auto)| (store, *auto)),
             ) {
-                emit(&updates, Event::Error(format!("{error:#}")));
+                emit(&updates, Event::Error(error.into()));
             }
             emit(&updates, Event::Disconnected);
         });
@@ -1660,6 +1656,44 @@ mod tests {
         for peer in [left, right] {
             peer.next(|event| matches!(event, Event::Paired { .. }).then_some(()));
         }
+    }
+
+    #[test]
+    fn unplug_while_awaiting_approval_reports_connection_loss() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("photo.jpg");
+        fs::write(&file, b"sample")?;
+        let (sender, receiver) = connected(temp.path());
+        pair(&sender, &receiver);
+        sender.commands.send(Command::Send(vec![file]))?;
+        receiver.next(|event| matches!(event, Event::Incoming { .. }).then_some(()));
+        sender.next(|event| matches!(event, Event::AwaitingApproval(true)).then_some(()));
+        receiver.socket.shutdown(Shutdown::Both)?;
+        let next = || sender.events.recv_timeout(Duration::from_secs(5));
+        let event = next()?;
+        assert!(
+            matches!(event, Event::Error(SessionError::ConnectionLost(_))),
+            "{event:?}"
+        );
+        assert!(matches!(next()?, Event::Disconnected));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_source_preserves_the_actual_path_for_the_queue() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("example: missing.txt");
+        let error = transfer::scan_batch(
+            std::slice::from_ref(&path),
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .err()
+        .context("Expected a missing source")?;
+        assert!(
+            matches!(SessionError::from(error), SessionError::Unreadable { path: p, .. } if p == path)
+        );
+        Ok(())
     }
 
     #[test]
@@ -2324,7 +2358,10 @@ mod tests {
                 _ => {}
             }
         };
-        assert!(error.contains("Unrecognized staging folder"), "{error}");
+        assert!(
+            error.to_string().contains("Unrecognized staging folder"),
+            "{error}"
+        );
 
         right
             .commands
@@ -2413,7 +2450,7 @@ mod tests {
                 _ => {}
             }
         };
-        assert!(error.contains("batch"), "{error}");
+        assert!(error.to_string().contains("batch"), "{error}");
 
         left.commands.send(Command::Send(vec![small]))?;
         right.approve_batch();

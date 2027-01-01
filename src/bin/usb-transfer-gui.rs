@@ -15,8 +15,8 @@ use eframe::egui;
 use indexmap::IndexMap;
 use usb_direct_transfer::{
     Command, ConnectionMonitor, ConnectionReport, Event, FileProgress, ItemSize, LinkStatus,
-    Options, PairingStore, Pending, PreparationProgress, Session, Summary, TransferItem, Transport,
-    discard, pending, probe_peer, start_desktop,
+    Options, PairingStore, Pending, PreparationProgress, Session, SessionError, Summary,
+    TransferItem, Transport, discard, pending, probe_peer, start_desktop,
 };
 
 #[path = "usb-transfer-gui/appearance.rs"]
@@ -280,7 +280,7 @@ struct Desktop {
     session_detail: Option<String>,
     active_transport: Option<Transport>,
     peer_name: Option<String>,
-    error: Option<String>,
+    error: Option<SessionError>,
     destination: Option<PathBuf>,
     // Picker and drop results stay separate from the batches approved to send.
     queued: Batch,
@@ -477,19 +477,21 @@ impl Desktop {
                     self.loading_pending = false;
                     match result {
                         Ok(items) => self.saved = items,
-                        Err(error) => self.error = Some(error),
+                        Err(error) => self.error = Some(SessionError::Other(error)),
                     }
                 }
                 Background::Discarded(path, result) => {
                     self.discarding = false;
                     if let Err(error) = result {
-                        self.error = Some(error);
+                        self.error = Some(SessionError::Other(error));
                     }
                     if Some(&path) == self.destination.as_ref() {
                         self.refresh_pending(ctx);
                     }
                 }
-                Background::FolderOpened(Err(message)) => self.error = Some(message),
+                Background::FolderOpened(Err(message)) => {
+                    self.error = Some(SessionError::Other(message))
+                }
                 Background::FolderOpened(Ok(())) | Background::Pending(_, _) => {}
             }
         }
@@ -653,7 +655,9 @@ impl Desktop {
             .as_ref()
             .is_some_and(|session| session.commands.send(command).is_ok());
         if !sent {
-            self.error = Some("The session ended. Reconnect to continue.".into());
+            self.error = Some(SessionError::Other(
+                "The session ended. Reconnect to continue.".into(),
+            ));
         }
         sent
     }
@@ -737,16 +741,12 @@ impl Desktop {
         !self.offered.is_empty()
     }
 
-    fn session_error(&mut self, error: String) {
+    fn session_error(&mut self, error: SessionError) {
         // Unplugging an idle cable can surface as a socket error on either
         // end. Keep the technical detail in diagnostics and let the header
         // show the new connection state without obscuring a completed transfer.
-        if error.starts_with("Cable session ended or the peer stopped responding")
-            || error.starts_with("Broken pipe (os error ")
-            || error.starts_with("Connection reset by peer (os error ")
-            || error.starts_with("Network is unreachable (os error ")
-        {
-            self.session_detail = Some(error);
+        if let SessionError::ConnectionLost(detail) = error {
+            self.session_detail = Some(detail);
             let message = if self.sending() {
                 Some("Transfer interrupted. Reconnect and send the selection again.")
             } else if self.receiving || self.incoming.is_some() {
@@ -760,7 +760,7 @@ impl Desktop {
                 Some("Connection lost. Reconnect the cable and keep both apps open.")
             };
             if let Some(message) = message {
-                self.error = Some(message.into());
+                self.error = Some(SessionError::Other(message.into()));
             }
         } else {
             self.error = Some(error);

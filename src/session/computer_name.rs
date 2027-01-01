@@ -1,5 +1,5 @@
 //! A per-session display label, exchanged only after both sides authorize.
-use super::Io;
+use crate::stream::{ReadWrite, read_array};
 use std::io;
 
 fn usable(name: &str) -> Option<&str> {
@@ -35,17 +35,16 @@ pub(super) fn local() -> String {
         .to_owned()
 }
 
-pub(super) fn exchange(stream: &mut dyn Io, local: &str) -> io::Result<Option<String>> {
+pub(super) fn exchange(stream: &mut dyn ReadWrite, local: &str) -> io::Result<Option<String>> {
     // One byte of length bounds both reads and writes. Zero means unavailable.
     let local = &local[..local.floor_char_boundary(u8::MAX as usize)];
     stream.write_all(&[local.len() as u8])?;
     stream.write_all(local.as_bytes())?;
     stream.flush()?;
 
-    let mut length = [0];
-    stream.read_exact(&mut length)?;
+    let [length] = read_array(stream)?;
     let mut bytes = [0; u8::MAX as usize];
-    let remote = &mut bytes[..length[0] as usize];
+    let remote = &mut bytes[..length as usize];
     stream.read_exact(remote)?;
     Ok(str::from_utf8(remote)
         .ok()

@@ -5,6 +5,7 @@ mod resume;
 mod staging_batch;
 mod streaming;
 
+use crate::stream::{ReadWrite, read_array};
 use anyhow::{Context, Result, bail, ensure};
 use filetime::FileTime;
 pub use items::{ItemSize, TransferItem};
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 const STAGING_DIRECTORY: &str = ".usb-direct-transfer";
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+const MAX_LOCAL_NAME: usize = 255;
 pub(crate) const MAX_FOLDER_LABEL: usize = 4096;
 const CHUNK: usize = 1024 * 1024;
 const PUBLICATION_BATCH_SIZE: usize = 32;
@@ -28,9 +30,6 @@ const STATE_VERSION: u32 = 1;
 const STAGING_MARKER: &[u8] = b"usb-direct-transfer staging v1\n";
 const PREPARING: usize = u32::MAX as usize;
 const PUBLISHED: usize = 0;
-
-pub trait ReadWrite: Read + Write + Send {}
-impl<T: Read + Write + Send + ?Sized> ReadWrite for T {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -188,8 +187,48 @@ impl OfferPreview {
 
 struct Source {
     path: PathBuf,
-    identity: FileIdentity,
+    stamp: FileStamp,
     checkpoint_states: Vec<digest::Context>,
+}
+
+impl Source {
+    // Check the handle we actually read, then recheck the path after reading.
+    // A rename can leave an open handle pointing at the original file.
+    fn open(&self) -> Result<File> {
+        let file = open_regular(&self.path)?;
+        self.verify(&file.metadata()?)?;
+        Ok(file)
+    }
+
+    fn verify_path(&self) -> Result<()> {
+        self.verify(&fs::symlink_metadata(&self.path)?)
+    }
+
+    fn verify(&self, metadata: &Metadata) -> Result<()> {
+        ensure!(
+            is_regular(metadata) && FileStamp::of(metadata) == self.stamp,
+            "File changed while preparing or sending {}",
+            display_path(&self.path)
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    bytes: u64,
+    modified: Modified,
+    identity: FileIdentity,
+}
+
+impl FileStamp {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            bytes: metadata.len(),
+            modified: Modified::from(metadata),
+            identity: FileIdentity::from(metadata),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -262,7 +301,7 @@ impl Prepared {
             hash.update(bytes);
         }
         for source in self.sources.iter().flatten() {
-            hash.update(&serde_json::to_vec(&source.identity)?);
+            hash.update(&serde_json::to_vec(&source.stamp.identity)?);
         }
         self.manifest.stream_id = Some(hex_digest(hash.finish()));
         describe(&self.manifest)?;
@@ -487,7 +526,10 @@ pub(crate) fn scan_batch(
             cancelled,
             &mut scanned,
         )
-        .with_context(|| format!("Cannot read {}", display_path(path)))?;
+        .map_err(|error| crate::SessionError::Unreadable {
+            path: path.to_owned(),
+            cause: format!("{error:#}"),
+        })?;
         if !root.entries.is_empty() {
             parents.push(path.parent().unwrap_or(Path::new("")).to_owned());
             manifest.roots.push(root);
@@ -548,15 +590,8 @@ impl Prepared {
                 continue;
             };
             let interval = resume::interval(*bytes, remaining_checkpoints);
-            let (hash, checkpoints) = hash_source(
-                &source.path,
-                *bytes,
-                entry.modified,
-                interval,
-                &mut buffer,
-                &mut tick,
-            )
-            .with_context(|| format!("Cannot prepare {}", display_path(&source.path)))?;
+            let (hash, checkpoints) = hash_source(source, interval, &mut buffer, &mut tick)
+                .with_context(|| format!("Cannot prepare {}", display_path(&source.path)))?;
             *sha256 = hash;
             if !checkpoints.is_empty() {
                 remaining_checkpoints -= checkpoints.len();
@@ -673,7 +708,7 @@ fn scan(
         });
         sources.files.push(Some(Source {
             path: path.to_path_buf(),
-            identity: FileIdentity::from(&metadata),
+            stamp: FileStamp::of(&metadata),
             checkpoint_states: Vec::new(),
         }));
         sources.file_count += 1;
@@ -688,23 +723,16 @@ fn scan(
 }
 
 fn hash_source(
-    path: &Path,
-    bytes: u64,
-    modified: Modified,
+    source: &Source,
     interval: u64,
     buffer: &mut [u8],
     mut checked: impl FnMut(u64) -> Result<()>,
 ) -> Result<(String, Vec<digest::Context>)> {
     checked(0)?;
-    let mut file = open_regular(path)?;
-    let before = file.metadata()?;
-    ensure!(
-        before.len() == bytes && Modified::from(&before) == modified,
-        "File changed while preparing the transfer"
-    );
+    let mut file = source.open()?;
     let mut hasher = digest::Context::new(&digest::SHA256);
     let mut checkpoints = Vec::new();
-    let mut remaining = bytes;
+    let mut remaining = source.stamp.bytes;
     while remaining > 0 {
         let length = remaining.min(interval);
         copy_hashed(
@@ -720,11 +748,7 @@ fn hash_source(
             checkpoints.push(hasher.clone());
         }
     }
-    let after = file.metadata()?;
-    ensure!(
-        after.len() == bytes && Modified::from(&after) == modified,
-        "File changed while preparing the transfer"
-    );
+    source.verify_path()?;
     Ok((hex_digest(hasher.finish()), checkpoints))
 }
 
@@ -736,7 +760,7 @@ pub(crate) fn describe(manifest: &Manifest) -> Result<u64> {
                 && manifest
                     .source_folders
                     .iter()
-                    .all(|path| path.len() <= 4096)),
+                    .all(|path| path.len() <= MAX_FOLDER_LABEL)),
         "Invalid source folder labels"
     );
     ensure!(
@@ -905,14 +929,7 @@ pub(crate) fn send(
         let item = prepared.sources[index]
             .as_ref()
             .context("Missing source file")?;
-        let path = &item.path;
-        let mut source = open_regular(path)?;
-        let metadata = source.metadata()?;
-        ensure!(
-            metadata.len() == *bytes && Modified::from(&metadata) == entry.modified,
-            "Source changed since the offer: {}",
-            display_path(path)
-        );
+        let mut source = item.open()?;
         let mut hasher = if checkpoint != 0 {
             source.seek(SeekFrom::Start(offset))?;
             item.checkpoint_states
@@ -930,10 +947,11 @@ pub(crate) fn send(
             &mut hasher,
             copy.copying(index, offset, &mut progress),
         )?;
+        item.verify_path()?;
         ensure!(
             hex_digest(hasher.finish()) == *sha256,
             "Source changed while sending {}",
-            display_path(path)
+            display_path(&item.path)
         );
     }
     output.wire.flush()?;
@@ -1989,11 +2007,11 @@ fn numbered_name(name: &str, folder: bool, copy: usize) -> String {
     } else {
         format!(" ({copy})")
     };
-    if measured_name_length(name) + suffix.len() <= 255 {
+    if measured_name_length(name) + suffix.len() <= MAX_LOCAL_NAME {
         return format!("{stem}{suffix}{extension}");
     }
-    let extension = truncate_component(extension, 255 - suffix.len() - 1);
-    let available = 255 - suffix.len() - measured_name_length(extension);
+    let extension = truncate_component(extension, MAX_LOCAL_NAME - suffix.len() - 1);
+    let available = MAX_LOCAL_NAME - suffix.len() - measured_name_length(extension);
     let stem = truncate_component(stem, available);
     let shortened = format!("{stem}{suffix}{extension}");
     #[cfg(windows)]
@@ -2118,9 +2136,7 @@ fn read_prepared(stream: &mut impl Read) -> Result<usize> {
 }
 
 fn read_integer(stream: &mut impl Read) -> Result<usize> {
-    let mut number = [0; 4];
-    stream.read_exact(&mut number)?;
-    Ok(u32::from_be_bytes(number) as usize)
+    Ok(u32::from_be_bytes(read_array(stream)?) as usize)
 }
 
 fn write_integer(stream: &mut impl Write, number: usize) -> Result<()> {
@@ -2309,6 +2325,63 @@ mod tests {
         };
         let error = format!("{error:#}");
         assert!(error.contains("File changed while preparing"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn replace_with_same_metadata(path: &Path) -> Result<()> {
+        let before = path.metadata()?;
+        let replacement = path.with_extension("new");
+        fs::write(&replacement, b"second")?;
+        File::open(&replacement)?.set_modified(before.modified()?)?;
+        fs::rename(replacement, path)?;
+        let after = path.metadata()?;
+        assert_eq!(before.len(), after.len());
+        assert_eq!(Modified::from(&before), Modified::from(&after));
+        assert_ne!(FileIdentity::from(&before), FileIdentity::from(&after));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prehash_rejects_replacement_before_or_during_hashing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("notes.txt");
+        let cancel = AtomicBool::new(false);
+        for during in [false, true] {
+            fs::write(&path, b"before")?;
+            let mut batch = scan_batch(std::slice::from_ref(&path), &cancel, |_, _| {})?;
+            if !during {
+                replace_with_same_metadata(&path)?;
+            }
+            let result = batch.finish_hashes(&cancel, |done, _| {
+                if during && done > 0 {
+                    replace_with_same_metadata(&path).unwrap();
+                }
+            });
+            assert!(
+                result.is_err(),
+                "Accepted a replaced file (during hash: {during})"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prehashed_send_rejects_replacement_before_writing_any_payload() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("notes.txt");
+        fs::write(&path, b"before")?;
+        let batch = prepare(std::slice::from_ref(&path))?;
+        replace_with_same_metadata(&path)?;
+        let mut request = Vec::new();
+        write_integer(&mut request, 1)?;
+        write_integer(&mut request, 0)?;
+        let mut wire = Exchange::new(&request);
+        let result = send(&mut wire, &batch, ResumeVerification::silent(false), |_| {});
+        assert!(result.is_err());
+        assert!(wire.outgoing.is_empty(), "Wrote a replacement to the wire");
         Ok(())
     }
 

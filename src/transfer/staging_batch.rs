@@ -1,4 +1,4 @@
-use super::{Modified, copy_exact, is_regular, metadata_if_present, resume, sync_directory};
+use super::{FileStamp, copy_exact, is_regular, metadata_if_present, resume, sync_directory};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -116,8 +116,7 @@ pub(super) fn recover(
     {
         return Ok(false);
     }
-    let after = file.metadata()?;
-    if after.len() != bytes || Modified::from(&after) != Modified::from(&original) {
+    if FileStamp::of(&file.metadata()?) != FileStamp::of(&original) {
         return Ok(false);
     }
     file.sync_all()?;
