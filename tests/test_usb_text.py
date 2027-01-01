@@ -11,6 +11,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -52,6 +53,20 @@ def frame(*items):
 
 def single(data, name="note.txt"):
     return frame((0, name, data))
+
+
+def desktop_downloads(parent):
+    """A previously interrupted desktop copy and an unrelated, similarly named folder."""
+    folder = parent / "backup"
+    stage = folder / ".usb-direct-transfer"
+    partial = stage / ".damaged-example-1" / "0"
+    partial.parent.mkdir(parents=True)
+    (stage / "format").write_bytes(b"usb-direct-transfer staging v1\n")
+    partial.write_bytes(b"unfinished")
+    ordinary = folder / "archive" / stage.name / "format"
+    ordinary.parent.mkdir(parents=True)
+    ordinary.write_bytes(b"ordinary")
+    return folder, stage, partial, ordinary
 
 
 class ScriptedCable:
@@ -97,6 +112,14 @@ class CopyTests(unittest.TestCase):
         for choice in (settings, marker, alias / marker.name):
             with self.assertRaisesRegex(ValueError, "private pairing"):
                 usb.prepare_sources([choice])
+
+    def test_ubuntu_skips_desktop_staging_only_with_its_marker(self):
+        folder, stage, partial, ordinary = desktop_downloads(self.folder)
+        selected = usb.prepare_sources([folder])
+        self.assertEqual([e.path for e in selected.entries if e.kind == b"F"], [ordinary])
+        for path in (stage, partial):
+            with self.assertRaisesRegex(ValueError, "staging data"):
+                usb.prepare_sources([path])
 
     def source(self, data):
         path = self.folder / "source.txt"
@@ -287,6 +310,54 @@ class CopyTests(unittest.TestCase):
             self.receive(content[:3*usb.MIB])
         self.assertEqual(list(self.folder.iterdir()), [])
 
+    def test_saved_selection_rejects_edits_and_unlisted_files(self):
+        message = frame((0, "folder", None), (1, "earlier", b"first"), (1, "later", b"last"))
+        for name in ("earlier", "extra"):
+            with self.subTest(name=name):
+                def edit():
+                    stage = next(self.folder.glob(".usb-incoming-*"))
+                    (stage / "folder" / name).write_bytes(b"wrong")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    self.receive(message, check=edit)
+                self.assertNotIn(call(marker("SAVED")), self.sock.sendall.call_args_list)
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_destination_alias_keeps_the_original_download_folder(self):
+        storage = self.folder / "storage"
+        storage.mkdir()
+        alias = self.folder / "Downloads"
+        alias.symlink_to(storage, target_is_directory=True)
+
+        def redirect():
+            alias.unlink()
+            alias.symlink_to(self.folder, target_is_directory=True)
+
+        sock = Mock()
+        with redirect_stdout(io.StringIO()):
+            saved = usb.receive_tree(sock, io.BytesIO(single(b"data")), SESSION,
+                                     alias, usb.LIMIT, redirect)
+        self.assertEqual(saved, storage.resolve() / "note.txt")
+        self.assertEqual(saved.read_bytes(), b"data")
+        self.assertFalse((alias / "note.txt").exists())
+        self.assertIn(call(marker("SAVED")), sock.sendall.call_args_list)
+
+    def test_saved_file_rejects_an_edit_between_chunks(self):
+        body = b"x" * (usb.CHUNK + 1)
+        update = usb.Progress.update
+
+        def edit(progress, amount, index):
+            update(progress, amount, index)
+            if amount == usb.CHUNK:
+                stage = next(self.folder.glob(".usb-incoming-*"))
+                with (stage / "note.txt").open("r+b") as f:
+                    f.write(b"changed")
+
+        with patch.object(usb.Progress, "update", edit):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.receive(single(body))
+        self.assertNotIn(call(marker("SAVED")), self.sock.sendall.call_args_list)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
     def test_disconnect_after_last_bytes_before_publish(self):
         with self.assertRaises(ConnectionError):
             self.receive(single(b"done"), check=Mock(side_effect=ConnectionError("unplugged")))
@@ -435,7 +506,7 @@ class CopyTests(unittest.TestCase):
 class LocalCable(usb.Cable):
     """Test the actual TCP code with both endpoints confined to IPv6 loopback."""
     def __init__(self):
-        self.name = "lo"
+        self.name = "lo0" if sys.platform == "darwin" else "lo"
         self.identity = ("test", 0)
         self.local = self.mac = "::1"
         self.max_wait = 4
@@ -445,6 +516,11 @@ class LocalCable(usb.Cable):
 
     def check(self):
         pass
+
+    def bind_interface(self, sock):
+        # The Mac tests use ::1 at both ends without Linux's SO_BINDTODEVICE.
+        if sys.platform != "darwin":
+            super().bind_interface(sock)
 
     def connect(self, wait):
         return super().connect(min(self.max_wait, wait))
@@ -493,7 +569,7 @@ ifconfig() {
 '''
         env = dict(os.environ, HOME=str(self.folder), CHOSEN=json.dumps(list(map(str, choices))),
                    PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                   LOOPBACK_INDEX=str(socket.if_nametoindex("lo")))
+                   LOOPBACK_INDEX=str(socket.if_nametoindex(self.cable.name)))
         with subprocess.Popen([SHELL, "-c", stubs + cmd], cwd=self.folder, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, start_new_session=True) as proc:
@@ -523,6 +599,8 @@ ifconfig() {
     def mixed(self):
         docs = self.folder / "Docs ☕"
         (docs / "empty" / "deep").mkdir(parents=True)
+        (docs / "0").mkdir()
+        (docs / "0" / "0").write_bytes(b"zero")
         (docs / "inner").mkdir()
         (docs / "inner" / ".hidden").write_bytes(b"hidden")
         (docs / "inner" / "binary.mp4").write_bytes(bytes(range(256)) * 5000)
@@ -577,6 +655,17 @@ ifconfig() {
                 output, _ = proc.communicate(timeout=5)
                 self.assertNotEqual(proc.returncode, 0, output)
                 self.assertIn("private pairing", output)
+
+    def test_mac_skips_desktop_staging_only_with_its_marker(self):
+        folder, stage, partial, ordinary = desktop_downloads(self.folder)
+        saved = self.batch("receive", [folder])
+        self.assertFalse((saved / stage.relative_to(self.folder)).exists())
+        self.assertEqual((saved / ordinary.relative_to(self.folder)).read_bytes(), b"ordinary")
+        for path in (stage, partial):
+            with self.mac("receive", choices=[path]) as proc:
+                output, _ = proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0, output)
+                self.assertIn("staging data", output)
 
     def test_receive_mixed_selection(self):
         self.verify_batch("receive")
@@ -858,6 +947,55 @@ ifconfig() {
                 self.assertNotEqual(proc.returncode, 0, output)
                 self.assertNotIn("Verified on Mac", output)
         self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_mac_keeps_the_original_download_folder(self):
+        storage = self.folder / "storage"
+        self.downloads.rename(storage)
+        self.downloads.symlink_to(storage, target_is_directory=True)
+        contents = single(b"data")
+        with self.mac("send") as proc:
+            with self.cable.connection(4) as (sock, stream):
+                usb.expect(stream, "READY", SESSION)
+                usb.request(sock, "SEND", SESSION)
+                sock.sendall(contents[:usb.HEADER.size])
+                usb.expect(stream, "GET", SESSION)
+                self.downloads.unlink()
+                self.downloads.symlink_to(self.inbox, target_is_directory=True)
+                sock.sendall(contents[usb.HEADER.size:])
+                usb.expect(stream, "SAVED", SESSION)
+                output, _ = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(next(storage.glob("USB-*/note.txt")).read_bytes(), b"data")
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_mac_rejects_an_edited_staged_selection(self):
+        contents = frame((0, "folder", None), (1, "first", b"first"),
+                         (1, "later", b"x" * usb.CHUNK + b"last"))
+        split = contents.index(b"last")
+        for name in ("first", "extra", "later"):
+            with self.subTest(name=name), self.mac("send") as proc:
+                with self.cable.connection(4) as (sock, stream):
+                    usb.expect(stream, "READY", SESSION)
+                    usb.request(sock, "SEND", SESSION)
+                    sock.sendall(contents[:usb.HEADER.size])
+                    usb.expect(stream, "GET", SESSION)
+                    sock.sendall(contents[usb.HEADER.size:split])
+                    # Hold back the final bytes until the second file is in progress.
+                    deadline = time.monotonic() + 3
+                    while True:
+                        later = next(self.downloads.glob(".usb-incoming-*/folder/later"), None)
+                        if later and later.stat().st_size == usb.CHUNK:
+                            break
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    with (later.parent / name).open("xb" if name == "extra" else "r+b") as f:
+                        f.write(b"wrong")
+                    sock.sendall(contents[split:])
+                    output, _ = proc.communicate(timeout=5)
+                    self.assertNotEqual(proc.returncode, 0, output)
+                    self.assertIn("changed", output)
+                    self.assertNotIn("Verified on Mac", output)
+            self.assertEqual(list(self.downloads.iterdir()), [])
 
     def test_mac_rejects_bad_name_parent_and_duplicate(self):
         for bad in (single(b"bad", "../outside"), frame((1, "missing", None)),

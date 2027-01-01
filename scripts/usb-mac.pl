@@ -6,12 +6,13 @@ use Cwd qw(abs_path);
 use Digest::SHA;
 use Encode qw(encode_utf8 decode FB_CROAK LEAVE_SRC);
 use Fcntl qw(:DEFAULT :mode O_NOFOLLOW);
-use File::Basename qw(basename);
+use File::Basename qw(basename dirname);
 use File::Path qw(remove_tree);
 use File::Temp qw(tempdir);
 use IO::Handle;
 use JSON::PP qw(decode_json);
-use Socket qw(AF_INET6 SOCK_STREAM SOL_SOCKET SO_REUSEADDR AI_NUMERICHOST getaddrinfo);
+use Socket qw(AF_INET6 SOCK_STREAM SOL_SOCKET SO_REUSEADDR IPPROTO_TCP TCP_NODELAY
+              AI_NUMERICHOST getaddrinfo);
 use Time::HiRes qw(stat lstat);
 
 # Match the transfer limits and units in usb-text.py.
@@ -23,6 +24,7 @@ use constant {
     MAX_NAME_BYTES => 255,
     MAX_SUFFIX_BYTES => 64,
     MAX_ITEMS => 1_000_000,
+    STAGING_MARKER => "usb-direct-transfer staging v1\n",
 };
 
 my ($addr, $port, $id, $mode, $limit, $wait) = @ARGV;
@@ -31,7 +33,6 @@ die "Use the command printed on Ubuntu.\n" unless @ARGV == 6 &&
     $port =~ /\A[0-9]+\z/ && $port > 0 && $port <= 65535 &&
     $limit =~ /\A[0-9]+\z/ && $wait =~ /\A[1-9][0-9]*\z/ &&
     $id =~ /\A[0-9a-f]{32}\z/ && $mode =~ /\A(send|receive|roundtrip)\z/;
-my $downloads = "$ENV{HOME}/Downloads";
 my ($peer, $stage);
 umask 0077;
 STDOUT->autoflush(1);
@@ -74,17 +75,20 @@ JXA
 sub identity {
     my @s = @_;
     die "Source no longer available.\n" unless @s;
-    return join(":", @s[0, 1, 2, 7, 9, 10]);
+    # Keep the fractional precision of Time::HiRes when comparing timestamps.
+    return pack("Q5d2", @s[0, 1, 2, 3, 7, 9, 10]);
 }
 
 # Match usb-text.py. Keep space separators, including nonbreaking spaces,
 # but replace control, format, line and paragraph characters in local names.
 my $unsafe_char = qr/[\\:\p{C}\p{Zl}\p{Zp}]/;
+my $needs_unicode_check = qr/[^\x20-\x7e]|[\\:]/;
 
 sub check_name {
     my ($name) = @_;
     die "Invalid item name.\n" if $name eq "" || $name eq "." || $name eq ".." ||
         $name =~ m{/} || length($name) > MAX_NAME_BYTES;
+    return unless $name =~ $needs_unicode_check;
     my $unicode = decode("UTF-8", $name, FB_CROAK | LEAVE_SRC);
     die "Invalid character in filename.\n" if $unicode =~ $unsafe_char;
 }
@@ -93,6 +97,7 @@ sub check_name {
 # Ubuntu. Keep complete characters and reserve room for collision numbers.
 sub copy_name {
     my ($raw, $label) = @_;
+    return $raw if !$label && length($raw) <= MAX_NAME_BYTES && $raw !~ $needs_unicode_check;
     my $name = decode("UTF-8", $raw, FB_CROAK | LEAVE_SRC);
     $name =~ s/$unsafe_char/_/g;
     return encode_utf8($name) if !$label && length(encode_utf8($name)) <= MAX_NAME_BYTES;
@@ -104,6 +109,20 @@ sub copy_name {
     }
     chop $stem while length(encode_utf8($stem.$label.$suffix)) > MAX_NAME_BYTES;
     return encode_utf8($stem.$label.$suffix);
+}
+
+sub desktop_data {
+    my ($path) = @_;
+    return "private pairing data" if $path =~ m{/usb-direct-transfer/(?:data/)?pairing\z}i;
+    return unless $path =~ m{/\.usb-direct-transfer\z}i;
+    my $marker = "$path/format";
+    my @s = lstat($marker);
+    return unless @s && S_ISREG($s[2]) && $s[7] == length(STAGING_MARKER);
+    sysopen(my $in, $marker, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        or die "Cannot check staging marker: $!\n";
+    my $n = sysread($in, my $data, length(STAGING_MARKER) + 1);
+    die "Cannot read staging marker: $!\n" unless defined $n;
+    return $data eq STAGING_MARKER ? "desktop staging data" : undef;
 }
 
 sub scan {
@@ -121,11 +140,15 @@ sub scan {
         if (!$parent) {
             # Resolve ancestor aliases once. Never follow a selected link.
             $path = abs_path($path) // die "Cannot resolve the selection: $!\n";
-            die "Cannot transfer private pairing data.\n"
-                if $path =~ m{/usb-direct-transfer/(?:data/)?pairing(?:/|\z)}i;
-        } elsif ($kind eq "D" && $path =~ m{/usb-direct-transfer/(?:data/)?pairing\z}i) {
-            warn "Skipped private pairing data.\n";
-            next;
+            for (my $dir = $path; $dir ne "/"; $dir = dirname($dir)) {
+                my $private = desktop_data($dir);
+                die "Cannot transfer $private.\n" if $private;
+            }
+        } elsif ($kind eq "D") {
+            if (my $private = desktop_data($path)) {
+                warn "Skipped $private.\n";
+                next;
+            }
         }
         my $size = $kind eq "F" ? $s[7] : 0;
         die "File exceeds the ".($limit / GIB)." GiB limit: $path\n" if $size > $limit;
@@ -179,13 +202,23 @@ sub expect {
     die "Unexpected or stale transfer.\n" unless take($peer, length($line)) eq $line;
 }
 
+# Coalesce file records during a send, then promptly flush control messages
+# that require a reply from the other computer.
+sub tcp_nodelay {
+    setsockopt($peer, IPPROTO_TCP, TCP_NODELAY, $_[0]) or die "Cannot configure TCP: $!\n";
+}
+
 sub copy_bytes {
     my ($in, $out, $left, $saving) = @_;
     my $sha = Digest::SHA->new(256);
     my $pending = 0;
+    my $stamp;
     while ($left) {
         my $data = take($in, $left > CHUNK ? CHUNK : $left);
+        die "Partial file changed during transfer.\n"
+            if defined($stamp) && identity(stat($out)) ne $stamp;
         put($out, $data);
+        $stamp = identity(stat($out)) if $saving;
         $sha->add($data);
         $left -= length($data);
         $pending += length($data);
@@ -194,7 +227,7 @@ sub copy_bytes {
             $pending = 0;
         }
     }
-    return $sha->digest;
+    return ($sha->digest, $stamp);
 }
 
 sub send_tree {
@@ -204,6 +237,7 @@ sub send_tree {
     print "Sending ".scalar(@$entries)." items ($total bytes) to Ubuntu.\n";
     put($peer, $header);
     expect("GET");
+    tcp_nodelay(0);
     for my $item (@$entries) {
         my ($rel, $parent, $name, $kind, $size, $before) = @$item;
         my $path = $prefix.$rel;
@@ -217,7 +251,7 @@ sub send_tree {
         my @opened = stat($in);
         die "Source changed: $path\n" unless S_ISREG($opened[2]) && $opened[7] == $size &&
             identity(@opened) eq identity(@s);
-        my $hash = copy_bytes($in, $peer, $size, 0);
+        my ($hash) = copy_bytes($in, $peer, $size, 0);
         die "Source changed: $path\n" unless identity(stat($in)) eq identity(@s) &&
             identity(lstat($path)) eq identity(@s);
         close $in;
@@ -226,12 +260,54 @@ sub send_tree {
     }
     my $digest = $tree->digest;
     die "Return copy changed.\n" if defined $expected && $digest ne $expected;
+    tcp_nodelay(1);
     put($peer, $digest."END $id\n");
     expect("SAVED");
     print "Ubuntu verified and saved the selection.\n";
 }
 
+sub directory_id {
+    my @s = lstat($_[0]);
+    die "Received folder changed during transfer.\n" unless @s && S_ISDIR($s[2]);
+    return join(":", @s[0, 1]);
+}
+
+sub check_folder {
+    my ($path, $original, $remaining) = @_;
+    die "Received folder changed during transfer.\n" unless directory_id($path) eq $original;
+    opendir(my $dir, $path) or die "Cannot check received folder: $!\n";
+    while (defined(my $name = readdir($dir))) {
+        next if $name eq "." || $name eq "..";
+        die "Received folder contents changed during transfer.\n" unless $remaining;
+        --$remaining;
+    }
+    closedir($dir);
+    return $remaining;
+}
+
+sub verify_staging {
+    my ($root, $entries) = @_;
+    my $remaining = check_folder($stage, $root, scalar @$entries);
+    for my $entry (@$entries) {
+        my ($rel, undef, undef, $kind, undef, $before) = @$entry;
+        my $path = "$stage/$rel";
+        if ($kind eq "D") {
+            $remaining = check_folder($path, $before, $remaining);
+            # Directory times settle once all children are in place. Pin
+            # these too before a possible round trip.
+            $entry->[5] = identity(lstat($path));
+        } else {
+            my @s = lstat($path);
+            die "Received file changed after verification.\n"
+                unless @s && S_ISREG($s[2]) && $s[3] == 1 && identity(@s) eq $before;
+        }
+    }
+    die "Received folder contents changed during transfer.\n" if $remaining;
+}
+
 sub receive_tree {
+    # Keep staging, publication and cleanup on the same volume if Downloads is a link.
+    my $downloads = abs_path("$ENV{HOME}/Downloads") // die "Cannot resolve Downloads: $!\n";
     my $header = take($peer, 16);
     my ($magic, $count, $total) = unpack("a4NQ>", $header);
     die "Invalid selection.\n" unless $magic eq "UDT2" && $count && $count <= MAX_ITEMS;
@@ -243,7 +319,7 @@ sub receive_tree {
         $free * 1024 >= $total + RESERVE;
     $stage = tempdir(".usb-incoming-XXXXXXXX", DIR => $downloads, CLEANUP => 0);
     my $tree = Digest::SHA->new(256)->add($header);
-    my @dirs = ("");
+    my @dirs = (["", directory_id($stage)]);
     my @entries;
     my $done = 0;
     print "Receiving $count items ($total bytes).\n";
@@ -257,26 +333,37 @@ sub receive_tree {
         my $name = take($peer, $len);
         check_name($name);
         $tree->add($record, $name);
-        my $rel = $dirs[$parent].$name;
+        my ($folder, $original) = @{$dirs[$parent]};
+        die "Received folder changed during transfer.\n"
+            unless directory_id(length($folder) ? "$stage/$folder" : $stage) eq $original;
+        my $rel = length($folder) ? "$folder/$name" : $name;
         my $path = "$stage/$rel";
+        my $stamp;
         if ($kind eq "D") {
             mkdir($path, 0700) or die "Cannot create $rel: $!\n";
-            $dirs[$i] = "$rel/";
+            $stamp = directory_id($path);
+            $dirs[$i] = [$rel, $stamp];
         } else {
             sysopen(my $out, $path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600)
                 or die "Cannot create $rel: $!\n";
-            my $hash = copy_bytes($peer, $out, $size, 1);
+            my $hash;
+            ($hash, $stamp) = copy_bytes($peer, $out, $size, 1);
             die "Checksum mismatch for $rel.\n" unless take($peer, 32) eq $hash;
             $out->sync or die "Disk sync failed: $!\n";
+            my @saved = stat($out);
+            $stamp //= identity(@saved); # An empty file has no write to sample.
+            die "Received file changed during verification.\n"
+                unless @saved && $saved[7] == $size && identity(@saved) eq $stamp;
             close $out or die "Disk write failed: $!\n";
             $tree->add($hash);
             $done += $size;
         }
-        push @entries, [$rel, $parent, $name, $kind, $size] if $mode eq "roundtrip" || $count == 1;
+        push @entries, [$rel, $parent, $name, $kind, $size, $stamp];
     }
     my $digest = $tree->digest;
     die "Selection checksum mismatch.\n" unless $done == $total && take($peer, 32) eq $digest;
     expect("END");
+    verify_staging($dirs[0][1], \@entries);
     my $dest = tempdir("USB-XXXXXXXX", DIR => $downloads, CLEANUP => 0);
     unless (rename($stage, $dest)) { rmdir $dest; die "Could not publish the selection.\n"; }
     undef $stage;
@@ -304,6 +391,7 @@ accept($peer, $server) or die $!;
 alarm 0;
 close $server;
 binmode $peer;
+tcp_nodelay(1);
 put($peer, "READY ".Digest::SHA::sha256_hex($id)."\n");
 expect(uc($mode));
 if ($mode eq "receive") { send_tree($entries, $total, "", undef); }

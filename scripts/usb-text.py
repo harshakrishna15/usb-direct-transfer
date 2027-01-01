@@ -138,6 +138,9 @@ class Cable:
                 return
         raise TimeoutError("No confirmation. Start again with a fresh Mac command.")
 
+    def bind_interface(self, sock):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.name.encode() + b"\0")
+
     def connect(self, wait):
         _, index = self.identity
         deadline = time.monotonic() + wait
@@ -145,11 +148,14 @@ class Cable:
             self.check()
             sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
             try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.name.encode() + b"\0")
+                self.bind_interface(sock)
                 sock.bind((self.local, 0, 0, index))
                 sock.settimeout(2)
                 sock.connect((self.mac, PORT, 0, index))
                 self.check()
+                # Handshake messages need a prompt reply even if TCP is still
+                # waiting for an acknowledgement of the preceding message.
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 # Bound individual reads and chunk writes, not the whole file.
                 sock.settimeout(30)
                 return sock
@@ -244,10 +250,11 @@ def copy_name(name, label="", *, nested=False):
         raise ValueError("Expected one filename without a directory.")
     # Match usb-mac.pl. isprintable() alone rejects Unicode spaces such as
     # the narrow no-break space between a time and its AM/PM suffix.
-    name = "".join(
-        c if c not in "\\:" and (c.isprintable() or unicodedata.category(c) == "Zs") else "_"
-        for c in name
-    )
+    if not name.isprintable() or "\\" in name or ":" in name:
+        name = "".join(
+            c if c not in "\\:" and (c.isprintable() or unicodedata.category(c) == "Zs") else "_"
+            for c in name
+        )
     if name.startswith(".") and not nested:
         name = "received" + name
     if not label and len(name.encode()) <= MAX_NAME_BYTES:
@@ -269,6 +276,7 @@ HEADER = struct.Struct("!4sIQ")    # magic, entry count, total file bytes
 RECORD = struct.Struct("!cIBQ")    # D/F, parent index, name bytes, file bytes
 MAX_ITEMS = 1_000_000
 MAX_TOTAL = 2**63 - 1
+STAGING_MARKER = b"usb-direct-transfer staging v1\n"
 
 
 class Entry(NamedTuple):
@@ -289,14 +297,27 @@ def source_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def pairing_directory(path):
-    """Recognize the desktop app's identity folder, including in backups."""
-    if path.name.lower() != "pairing":
-        return False
-    parent = path.parent
-    if parent.name.lower() == "data":
-        parent = parent.parent
-    return parent.name.lower() == "usb-direct-transfer"
+def desktop_data(path):
+    """Match the desktop app's private directories, including in backups."""
+    name = path.name.lower()
+    if name == "pairing":
+        parent = path.parent
+        if parent.name.lower() == "data":
+            parent = parent.parent
+        if parent.name.lower() == "usb-direct-transfer":
+            return "private pairing data"
+    elif name == ".usb-direct-transfer":
+        marker = path / "format"
+        try:
+            info = marker.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if stat.S_ISREG(info.st_mode) and info.st_size == len(STAGING_MARKER):
+            fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                if source.read(len(STAGING_MARKER) + 1) == STAGING_MARKER:
+                    return "desktop staging data"
+    return None
 
 
 def prepare_sources(paths, limit=LIMIT):
@@ -312,11 +333,13 @@ def prepare_sources(paths, limit=LIMIT):
         if not parent and not stat.S_ISLNK(info.st_mode):
             # Resolve ancestor aliases once, before walking the selected tree.
             path = path.resolve(strict=True)
-            if any(pairing_directory(p) for p in (path, *path.parents)):
-                raise ValueError("Cannot transfer private pairing data.")
-        elif parent and stat.S_ISDIR(info.st_mode) and pairing_directory(path):
-            print("Skipped private pairing data.", file=sys.stderr)
-            continue
+            for candidate in (path, *path.parents):
+                if private := desktop_data(candidate):
+                    raise ValueError(f"Cannot transfer {private}.")
+        elif parent and stat.S_ISDIR(info.st_mode):
+            if private := desktop_data(path):
+                print(f"Skipped {private}.", file=sys.stderr)
+                continue
         if len(entries) >= MAX_ITEMS:
             raise ValueError(f"Select at most {MAX_ITEMS:,} files and folders per transfer.")
         if stat.S_ISDIR(info.st_mode):
@@ -404,6 +427,8 @@ def send_tree(sock, stream, session, selection):
     header = HEADER.pack(b"UDT2", count, selection.size)
     sock.sendall(header)
     expect(stream, "GET", session)
+    # Let TCP combine small records during the unidirectional data phase.
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
     tree = hashlib.sha256(header)
     progress = Progress("Sending", selection.size, count)
     for index, entry in enumerate(selection.entries, 1):
@@ -423,6 +448,7 @@ def send_tree(sock, stream, session, selection):
             tree.update(digest)
         progress.update(0, index)
     progress.finish()
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.sendall(tree.digest())
     request(sock, "END", session)
     expect(stream, "SAVED", session)
@@ -430,7 +456,7 @@ def send_tree(sock, stream, session, selection):
 
 
 def sync_folder(folder):
-    directory = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+    directory = os.open(folder, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
         os.fsync(directory)
     finally:
@@ -464,10 +490,14 @@ def receive_file(stream, path, size, progress, index):
     pending = 0
     with path.open("xb", buffering=0) as out:
         os.fchmod(out.fileno(), 0o600)
+        stamp = None
 
         def write_chunk(chunk):
-            nonlocal pending
+            nonlocal pending, stamp
+            if stamp is not None and source_identity(os.fstat(out.fileno())) != stamp:
+                raise ValueError("Partial file changed during transfer.")
             written = out.write(chunk)
+            stamp = source_identity(os.fstat(out.fileno()))
             pending += written
             if pending >= SYNC_INTERVAL:
                 os.fdatasync(out.fileno())
@@ -478,10 +508,54 @@ def receive_file(stream, path, size, progress, index):
         if digest != exact(stream, 32):
             raise ValueError(f"Mismatched checksum for {path.name}. Nothing saved on Ubuntu.")
         os.fsync(out.fileno())
-    return digest
+        saved = os.fstat(out.fileno())
+        final = source_identity(saved)
+        if saved.st_size != size or (stamp is not None and final != stamp):
+            raise ValueError("Received file changed during verification.")
+    return digest, final
+
+
+class ReceivedFolder:
+    """Track only the local metadata needed to verify this folder at publication."""
+    __slots__ = ("path", "identity", "files")
+
+    def __init__(self, path):
+        self.path = path
+        self.identity = self._identity()
+        self.files = {}
+
+    def _identity(self):
+        info = self.path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Received folder changed during transfer.")
+        return info.st_dev, info.st_ino
+
+    def check(self):
+        if self._identity() != self.identity:
+            raise ValueError("Received folder changed during transfer.")
+
+    def verify(self, remaining):
+        self.check()
+        with os.scandir(self.path) as children:
+            for item in children:
+                remaining -= 1
+                if remaining < 0:
+                    raise ValueError("Received folder contents changed during transfer.")
+                if item.is_dir(follow_symlinks=False):
+                    continue  # Each directory has its own identity check.
+                original = self.files.pop(item.name, None)
+                info = item.stat(follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or source_identity(info) != original):
+                    raise ValueError("Received file changed after verification.")
+        if self.files:
+            raise ValueError("Received folder contents changed during transfer.")
+        return remaining
 
 
 def receive_tree(sock, stream, session, folder, limit, check_link, expected=None):
+    # A user-selected alias must point to the same destination through cleanup and sync.
+    folder = folder.resolve(strict=True)
     header = exact(stream, HEADER.size)
     magic, count, total = HEADER.unpack(header)
     if magic != b"UDT2" or not 1 <= count <= MAX_ITEMS or total > MAX_TOTAL:
@@ -494,7 +568,7 @@ def receive_tree(sock, stream, session, folder, limit, check_link, expected=None
     progress = Progress("Receiving", total, count)
     with tempfile.TemporaryDirectory(dir=folder, prefix=".usb-incoming-") as temp:
         stage = Path(temp)
-        dirs = {0: stage}
+        dirs = {0: ReceivedFolder(stage)}
         single = None
         request(sock, "GET", session)
         for index in range(1, count + 1):
@@ -509,12 +583,16 @@ def receive_tree(sock, stream, session, folder, limit, check_link, expected=None
             if name != copy_name(name, nested=True):
                 raise ValueError("Invalid filename from Mac.")
             tree.update(record + raw)
-            path = dirs[parent] / name
+            directory = dirs[parent]
+            directory.check()
+            path = directory.path / name
             if kind == b"D":
                 path.mkdir(mode=0o700)
-                dirs[index] = path
+                dirs[index] = ReceivedFolder(path)
             else:
-                tree.update(receive_file(stream, path, size, progress, index))
+                digest, stamp = receive_file(stream, path, size, progress, index)
+                directory.files[name] = stamp
+                tree.update(digest)
                 if count == 1:
                     single = path
             progress.update(0, index)
@@ -525,8 +603,13 @@ def receive_tree(sock, stream, session, folder, limit, check_link, expected=None
             raise ValueError("Returned selection differs. Nothing saved on Ubuntu.")
         progress.finish()
         for directory in reversed(dirs.values()):
-            sync_folder(directory)
+            sync_folder(directory.path)
         check_link()
+        remaining = count
+        for directory in dirs.values():
+            remaining = directory.verify(remaining)
+        if remaining:
+            raise ValueError("Received folder contents changed during transfer.")
         saved = publish(stage, single, expected is not None)
     try:
         sync_folder(folder)

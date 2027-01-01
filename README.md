@@ -94,7 +94,7 @@ Paste the block into Mac Terminal. In the picker, hold **Command (⌘)** and cli
 - Only the selected names and their relative structure travel with the data. Two selected items with the same top-level name are numbered. A selected top-level dotfile gets a visible `received` prefix. Nested dotfiles keep their names.
 - Both directions preserve Unicode spaces, including the narrow space before AM or PM in Mac screenshot names. The scripts replace line breaks and text direction controls with underscores. Other nonportable names may be adjusted or refused. If two entries collide on the destination filesystem, the batch stops without replacing any existing data.
 - Symbolic links, sockets, named pipes and device nodes stop the selection. The scripts do not follow links to files outside a selected folder. Received files are private and have no execute permission. The scripts copy file bytes, without timestamps, permissions, resource forks or extended attributes.
-- The receiver checks each SHA-256 and a combined checksum of the ordered names, parent directories, sizes and file hashes. It makes the selection visible only when all checks pass. A single file can still be transferred with the same commands.
+- The receiver checks each SHA-256 and a combined checksum of the ordered names, parent directories, sizes and file hashes. It also checks for edits during the copy and unexpected items in the staging folder before making the selection visible. A single file can still be transferred with the same commands.
 
 ## Shorter Mac commands for repeat use
 
@@ -124,7 +124,7 @@ The script streams data in chunks and checks the SHA-256 as it goes. The size li
 
 Both computers read the sources without modifying them. An incoming batch stays in a private staging directory until it is complete. If a later file fails, earlier files in that batch are discarded too. A verified batch is published together in a new directory.
 
-The Ubuntu and Mac scripts skip the desktop app’s private `usb-direct-transfer/pairing` folder when copying a larger folder. Selecting the pairing folder or a file inside it directly stops the transfer.
+The Ubuntu and Mac scripts skip the desktop app’s private `usb-direct-transfer/pairing` folder and its marked `.usb-direct-transfer` recovery folders when copying a larger folder. Selecting one of these folders or a file inside it directly stops the transfer.
 
 1. If a terminal is still waiting, press Ctrl+C. The Ubuntu helper releases its USB handles and [temporary TAP adapter](https://docs.kernel.org/networking/tuntap.html) on exit. The Mac listener also has a timeout.
 2. Check the destination. A complete copy may already be there if the cable came out while the confirmation was traveling back. A successful first leg of a round trip remains saved on the Mac even if the return fails.
