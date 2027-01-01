@@ -15,14 +15,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "../usb-ncm/src/safety.rs"]
+pub(crate) mod safety;
 mod setup;
+#[path = "../usb-ncm/src/speed.rs"]
+mod speed;
 #[cfg(target_os = "linux")]
 mod usb_helper;
 #[path = "../usb-ncm/src/wire.rs"]
 mod wire;
 pub use setup::LinkStatus;
+pub use speed::Usb3Speed;
 use wire::{BENCH_DISCOVERY, DISCOVERY, DISCOVERY_V6};
-pub use wire::{DISCOVERY_PORT, MAC_USB_PRODUCT_IDS, SESSION_PORT};
+pub use wire::{CABLE_GUIDANCE, DISCOVERY_PORT, MAC_USB_PRODUCT_IDS, SESSION_PORT};
 const DISCOVERY_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
 const AUTOMATIC: &[u8; 8] = b"UDT1AUTO";
 const MANUAL: &[u8; 8] = b"UDT1PAIR";
@@ -95,6 +101,7 @@ impl Options {
 pub enum Transport {
     Thunderbolt,
     Usb2,
+    Usb3(Usb3Speed),
     Usb,
 }
 
@@ -103,16 +110,31 @@ impl Transport {
         match self {
             Self::Thunderbolt => "Thunderbolt/USB4",
             Self::Usb2 => "USB 2",
+            Self::Usb3(Usb3Speed::Gbps5) => "USB 3 (5 Gbps)",
+            Self::Usb3(Usb3Speed::Gbps10) => "USB 3 (10 Gbps)",
+            Self::Usb3(Usb3Speed::Gbps20) => "USB 3 (20 Gbps)",
             Self::Usb => "USB",
         }
     }
 
     #[cfg(any(target_os = "linux", all(test, unix)))]
     pub(crate) fn usb(speed: &str) -> Self {
-        if speed.trim() == "480" {
+        Self::usb_rate(speed.trim().parse().unwrap_or_default())
+    }
+
+    pub(crate) fn usb_rate(mbps: u16) -> Self {
+        if mbps == 480 {
             Self::Usb2
         } else {
-            Self::Usb
+            Usb3Speed::from_mbps(mbps).map_or(Self::Usb, Self::Usb3)
+        }
+    }
+
+    pub(crate) fn usb_mbps(self) -> u16 {
+        match self {
+            Self::Usb2 => 480,
+            Self::Usb3(rate) => rate as u16,
+            Self::Usb | Self::Thunderbolt => 0,
         }
     }
 }
@@ -186,9 +208,19 @@ struct Cable {
     driver: String,
     up: bool,
     addresses: Vec<Address>,
+    #[cfg(target_os = "linux")]
+    usb_device: Option<std::path::PathBuf>,
 }
 
 impl Cable {
+    #[cfg(target_os = "linux")]
+    fn usb_port(&self) -> Result<Option<safety::UsbPort>> {
+        self.usb_device
+            .as_deref()
+            .map(safety::UsbPort::inspect)
+            .transpose()
+    }
+
     fn view(&self) -> Interface {
         let address = self
             .addresses
@@ -196,7 +228,13 @@ impl Cable {
             .map(|a| a.ip.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let state = if !self.up {
+        #[cfg(target_os = "linux")]
+        let blocked = self.usb_port().is_err();
+        #[cfg(not(target_os = "linux"))]
+        let blocked = false;
+        let state = if blocked {
+            "USB connection blocked"
+        } else if !self.up {
             "link down"
         } else if address.is_empty() {
             "link up, no usable address"
@@ -209,7 +247,7 @@ impl Cable {
             address,
             status: format!("{} · {} · {state}", self.kind.label(), self.driver),
             up: self.up,
-            ready: self.up && !self.addresses.is_empty(),
+            ready: !blocked && self.up && !self.addresses.is_empty(),
         }
     }
 }
@@ -230,19 +268,23 @@ struct Selection {
     addresses: Vec<Address>,
     peer: Option<IpAddr>,
     #[cfg(target_os = "linux")]
+    usb_port: Option<safety::UsbPort>,
+    #[cfg(target_os = "linux")]
     helper: Option<usb_helper::Helper>,
 }
 
 impl Selection {
-    fn new(cable: &Cable, addresses: Vec<Address>, peer: Option<IpAddr>) -> Self {
-        Self {
+    fn new(cable: &Cable, addresses: Vec<Address>, peer: Option<IpAddr>) -> Result<Self> {
+        Ok(Self {
             name: cable.name.clone(),
             transport: cable.kind,
             addresses,
             peer,
             #[cfg(target_os = "linux")]
+            usb_port: cable.usb_port()?,
+            #[cfg(target_os = "linux")]
             helper: None,
-        }
+        })
     }
 }
 
@@ -316,7 +358,7 @@ fn select(scan: &Scan, options: &Options) -> Result<Selection> {
             for address in addresses {
                 match parse_peer(text, &cable.name, address.index) {
                     Ok(peer) if address.directly_reaches(peer) => {
-                        return Ok(Selection::new(cable, vec![address], Some(peer)));
+                        return Selection::new(cable, vec![address], Some(peer));
                     }
                     Ok(_) => {}
                     Err(error) => last_error = Some(error),
@@ -333,7 +375,7 @@ fn select(scan: &Scan, options: &Options) -> Result<Selection> {
                 };
                 !std::mem::replace(used, true)
             });
-            return Ok(Selection::new(cable, addresses, None));
+            return Selection::new(cable, addresses, None);
         }
     }
     if let Some(error) = last_error {
@@ -751,6 +793,11 @@ fn find_peer(
     let manual = link.peer;
     let mut endpoints =
         pairing_endpoints(name, &link.addresses, SESSION_PORT, cancel, &mut status)?;
+    // The listener may have spent time waiting for another instance to exit.
+    #[cfg(target_os = "linux")]
+    if let Some(port) = &link.usb_port {
+        port.check()?;
+    }
     if manual.is_none() {
         for endpoint in &mut endpoints {
             match Discovery::new(endpoint.address) {
@@ -805,6 +852,10 @@ fn find_peer(
         let now = Instant::now();
         if now >= next_link_check {
             next_link_check = now + Duration::from_secs(1);
+            #[cfg(target_os = "linux")]
+            if let Some(port) = &link.usb_port {
+                port.check()?;
+            }
             ensure!(
                 scan()?.cables.iter().any(|cable| cable.up
                     && cable.name == *name
@@ -932,13 +983,23 @@ pub fn benchmark(
         (MIB..=16 * 1024 * MIB).contains(&bytes),
         "Benchmark size must be between 1 MiB and 16 GiB"
     );
-    let (mut stream, initiator, _link) =
-        connect_mode(options, cancel, Mode::Benchmark, |update| {
-            status(match update {
-                ConnectStatus::Link(link) => link.to_string(),
-                ConnectStatus::Detail(message) | ConnectStatus::PortBusy(message) => message,
-            });
-        })?;
+    let (stream, initiator, link) = connect_mode(options, cancel, Mode::Benchmark, |update| {
+        status(match update {
+            ConnectStatus::Link(link) => link.to_string(),
+            ConnectStatus::Detail(message) | ConnectStatus::PortBusy(message) => message,
+        });
+    })?;
+    link.finish(benchmark_stream(stream, initiator, bytes, cancel, status))
+}
+
+fn benchmark_stream(
+    mut stream: TcpStream,
+    initiator: bool,
+    bytes: u64,
+    cancel: &AtomicBool,
+    mut status: impl FnMut(String),
+) -> Result<String> {
+    const MIB: u64 = 1024 * 1024;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.write_all(&bytes.to_be_bytes())?;
@@ -976,7 +1037,45 @@ pub fn benchmark(
 
 pub(crate) struct LinkGuard {
     _stop: mpsc::Sender<()>,
-    _selection: Selection,
+    failure: mpsc::Receiver<anyhow::Error>,
+    selection: Selection,
+}
+
+#[cfg(target_os = "linux")]
+fn usb_connected(port: &safety::UsbPort) -> Result<bool> {
+    match port.check() {
+        Ok(()) => Ok(true),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(libc::ENODEV) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+impl LinkGuard {
+    pub(crate) fn details(&self) -> (Transport, &str) {
+        (self.selection.transport, &self.selection.name)
+    }
+
+    // Preserve the port fault instead of reporting the resulting socket error.
+    pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
+        if let Ok(error) = self.failure.try_recv() {
+            return Err(error);
+        }
+        // Hardware or the helper can close the connection before the next poll.
+        #[cfg(target_os = "linux")]
+        if result.is_err()
+            && let Some(port) = &self.selection.usb_port
+        {
+            usb_connected(port)?;
+        }
+        result
+    }
 }
 
 fn watch(stream: &TcpStream, selection: Selection) -> Result<LinkGuard> {
@@ -995,25 +1094,51 @@ fn watch(stream: &TcpStream, selection: Selection) -> Result<LinkGuard> {
         candidates.next().is_none(),
         "More than one cable adapter has the connected socket's address"
     );
-    let check = link_checker(selection.name.clone(), address)?;
-    ensure!(check(), "Cable disconnected before the session started");
+    let carrier = link_checker(selection.name.clone(), address)?;
+    watch_carrier(stream, selection, carrier)
+}
+
+fn watch_carrier(
+    stream: &TcpStream,
+    selection: Selection,
+    carrier: impl Fn() -> bool + Send + 'static,
+) -> Result<LinkGuard> {
+    #[cfg(target_os = "linux")]
+    let port = selection.usb_port.clone();
+    let check = move || -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(port) = &port
+            && !usb_connected(port)?
+        {
+            return Ok(false);
+        }
+        Ok(carrier())
+    };
+    ensure!(check()?, "Cable disconnected before the session started");
     let stream = stream.try_clone()?;
     let (stop, signal) = mpsc::channel();
+    let (failed, failure) = mpsc::channel();
     thread::Builder::new()
         .name("cable-carrier".into())
         .spawn(move || {
             while let Err(mpsc::RecvTimeoutError::Timeout) =
                 signal.recv_timeout(Duration::from_millis(250))
             {
-                if !check() {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return;
+                match check() {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = failed.send(error);
+                    }
                 }
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
             }
         })?;
     Ok(LinkGuard {
         _stop: stop,
-        _selection: selection,
+        failure,
+        selection,
     })
 }
 
@@ -1299,6 +1424,8 @@ fn parse_mac(ifconfig: &str, ioreg: &str) -> Scan {
             driver: driver.to_owned(),
             up,
             addresses,
+            #[cfg(target_os = "linux")]
+            usb_device: None,
         });
     }
     // The public Apple NCM pair is exposed as en*, ahead of the anpi* private pair.
@@ -1395,6 +1522,8 @@ fn parse_windows(output: &str) -> Result<Scan> {
         .into_iter()
         .map(|adapter| Cable {
             name: adapter.name,
+            #[cfg(target_os = "linux")]
+            usb_device: None,
             kind: if adapter.thunderbolt {
                 Transport::Thunderbolt
             } else {
@@ -1595,12 +1724,14 @@ fn scan_linux(
             continue;
         }
         let adapter = net_root.join(name);
-        if let Some((product, private, kind)) = userspace_ncm(&adapter, usb_root) {
+        if let Some((product, private, device)) = userspace_ncm(&adapter, usb_root) {
             ranked.push((
                 private,
                 Cable {
                     name: name.into(),
-                    kind,
+                    kind: usb_transport(&device),
+                    #[cfg(target_os = "linux")]
+                    usb_device: Some(device),
                     driver: format!("usb-ncm 05ac:{product}"),
                     up: link.up(),
                     addresses: link.addresses()
@@ -1614,37 +1745,44 @@ fn scan_linux(
         let Ok(usb_driver) = fs::read_link(device.join("driver")) else {
             continue;
         };
-        let (kind, driver, private) = match usb_driver.file_name().and_then(|name| name.to_str()) {
-            Some("thunderbolt-net") => {
-                (Transport::Thunderbolt, "thunderbolt-net".to_owned(), false)
-            }
-            Some("cdc_ncm") => {
-                let Ok(interface) = fs::canonicalize(&device) else {
-                    continue;
-                };
-                let Some(device) = interface.parent() else {
-                    continue;
-                };
-                let Some(product) = apple_ncm_product(device) else {
-                    continue;
-                };
-                let number =
-                    fs::read_to_string(interface.join("bInterfaceNumber")).unwrap_or_default();
-                let private = number.trim() != "00";
-                (
-                    usb_transport(device),
-                    format!("cdc_ncm 05ac:{product}"),
-                    private,
-                )
-            }
-            _ => continue,
-        };
+        let (kind, driver, private, _usb_device) =
+            match usb_driver.file_name().and_then(|name| name.to_str()) {
+                Some("thunderbolt-net") => (
+                    Transport::Thunderbolt,
+                    "thunderbolt-net".to_owned(),
+                    false,
+                    None,
+                ),
+                Some("cdc_ncm") => {
+                    let Ok(interface) = fs::canonicalize(&device) else {
+                        continue;
+                    };
+                    let Some(device) = interface.parent() else {
+                        continue;
+                    };
+                    let Some(product) = apple_ncm_product(device) else {
+                        continue;
+                    };
+                    let number =
+                        fs::read_to_string(interface.join("bInterfaceNumber")).unwrap_or_default();
+                    let private = number.trim() != "00";
+                    (
+                        usb_transport(device),
+                        format!("cdc_ncm 05ac:{product}"),
+                        private,
+                        Some(device.to_owned()),
+                    )
+                }
+                _ => continue,
+            };
         ranked.push((
             private,
             Cable {
                 name: name.into(),
                 kind,
                 driver,
+                #[cfg(target_os = "linux")]
+                usb_device: _usb_device,
                 up: link.up(),
                 addresses: link.addresses().collect(),
             },
@@ -1696,7 +1834,7 @@ fn usb_transport(device: &std::path::Path) -> Transport {
 fn userspace_ncm(
     adapter: &std::path::Path,
     usb_root: &std::path::Path,
-) -> Option<(String, bool, Transport)> {
+) -> Option<(String, bool, std::path::PathBuf)> {
     use std::fs;
     let name = adapter.file_name()?.to_str()?.strip_prefix("udtusb")?;
     if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1749,7 +1887,7 @@ fn userspace_ncm(
             return None;
         }
     }
-    Some((product, pair == 2, usb_transport(&device)))
+    Some((product, pair == 2, device))
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -1848,6 +1986,7 @@ mod tests {
             ("idVendor", "05ac"),
             ("idProduct", "1902"),
             ("devnum", "11"),
+            ("authorized", "1"),
             ("bConfigurationValue", "1"),
         ] {
             fs::create_dir_all(&mac).unwrap();
@@ -1897,6 +2036,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const USB_SPEEDS: [(&str, Transport); 8] = [
+        ("480\n", Transport::Usb2),
+        (" 5000\n", Transport::Usb3(Usb3Speed::Gbps5)),
+        ("10000", Transport::Usb3(Usb3Speed::Gbps10)),
+        ("20000", Transport::Usb3(Usb3Speed::Gbps20)),
+        ("", Transport::Usb),
+        ("12", Transport::Usb),
+        ("40000", Transport::Usb),
+        ("5000 Mbps", Transport::Usb),
+    ];
+
+    #[cfg(unix)]
     #[test]
     fn userspace_tap_requires_a_live_usb_pair_and_link_local_ipv6() {
         use std::{fs, os::unix::fs::symlink};
@@ -1911,6 +2062,7 @@ mod tests {
         fs::write(mac.join("idVendor"), "05ac").unwrap();
         fs::write(mac.join("idProduct"), "1902").unwrap();
         fs::write(mac.join("devnum"), "11").unwrap();
+        fs::write(mac.join("authorized"), "1").unwrap();
         fs::write(mac.join("speed"), "480\n").unwrap();
         fs::write(adapter.join("tun_flags"), "0x1002\n").unwrap();
         let tag = adapter.join("ifalias");
@@ -1947,6 +2099,27 @@ mod tests {
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].ip.to_string(), "fe80::6");
         assert_eq!(snapshot.cables[0].driver, "usb-ncm 05ac:1902");
+        #[cfg(target_os = "linux")]
+        {
+            let port = mac.join("port");
+            fs::create_dir(&port).unwrap();
+            let counter = port.join("over_current_count");
+            fs::write(&counter, "1").unwrap();
+            let manual = Options {
+                interface: Some("udtusb0".into()),
+                peer: Some("fe80::7".into()),
+            };
+            assert!(!snapshot.cables[0].view().ready);
+            assert!(select(&snapshot, &manual).is_err());
+            assert!(select(&snapshot, &Options::default()).is_err());
+            fs::write(&counter, "0").unwrap();
+            assert!(select(&snapshot, &manual).is_ok());
+        }
+        for (rate, kind) in USB_SPEEDS {
+            fs::write(mac.join("speed"), rate).unwrap();
+            assert_eq!(scan().cables[0].kind, kind);
+        }
+        fs::write(mac.join("speed"), "480").unwrap();
         for invalid in [
             "usb-direct-transfer:3-4:12:0",
             "usb-direct-transfer:../3-4:11:0",
@@ -1981,6 +2154,8 @@ mod tests {
             fs::create_dir_all(device).unwrap();
             fs::write(device.join("idVendor"), vendor).unwrap();
             fs::write(device.join("idProduct"), product).unwrap();
+            fs::write(device.join("devnum"), "11").unwrap();
+            fs::write(device.join("authorized"), "1").unwrap();
         }
         for (name, device, child, number) in [
             ("enx-private", &apple, "1-1:1.2", "02"),
@@ -1995,8 +2170,7 @@ mod tests {
             symlink(&interface, net.join(name).join("device")).unwrap();
         }
 
-        let links = serde_json::from_str(
-            r#"[
+        let links = r#"[
           {"ifindex":10,"ifname":"enx-private","operstate":"UP","flags":["UP","LOWER_UP"],
            "addr_info":[{"local":"fe80::4","prefixlen":64}]},
           {"ifindex":11,"ifname":"enx-public","operstate":"UNKNOWN","flags":["UP","LOWER_UP"],
@@ -2006,11 +2180,17 @@ mod tests {
                         {"local":"fe80::8","prefixlen":64}]},
           {"ifindex":12,"ifname":"enx-external","operstate":"UP","flags":["UP","LOWER_UP"],
            "addr_info":[{"local":"fe80::9","prefixlen":64}]}
-        ]"#,
-        )
-        .unwrap();
-        let scan = scan_linux(links, &net, &usb);
+        ]"#;
+        let snapshot = || scan_linux(serde_json::from_str(links).unwrap(), &net, &usb);
+        let scan = snapshot();
         assert_eq!(scan.cables.len(), 2);
+        assert_eq!(scan.cables[0].kind, Transport::Usb);
+        for (rate, kind) in USB_SPEEDS {
+            fs::write(apple.join("speed"), rate).unwrap();
+            let updated = snapshot();
+            assert_eq!(updated.cables.len(), 2);
+            assert!(updated.cables.iter().all(|cable| cable.kind == kind));
+        }
         assert_eq!(scan.devices, ["Apple USB device 05ac:1902 detected"]);
         let Selection {
             name, addresses, ..
@@ -2021,6 +2201,12 @@ mod tests {
             addresses[0].socket(SESSION_PORT).to_string(),
             "[fe80::8%11]:48393"
         );
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(apple.join("authorized"), "0").unwrap();
+            assert!(select(&scan, &Options::default()).is_err());
+            assert!(scan.cables.iter().all(|c| !c.view().ready));
+        }
 
         let no_adapters = scan_linux(Vec::new(), &net, &usb);
         assert!(
@@ -2029,6 +2215,45 @@ mod tests {
                 .iter()
                 .any(|entry| entry.contains("Waiting for a cdc_ncm or usb-ncm adapter"))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_fault_closes_a_live_session_even_if_the_carrier_stays_up() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink};
+        let root = tempfile::tempdir()?;
+        let device = root.path().join("3-4");
+        let port = root.path().join("usb3-port4");
+        fs::create_dir(&device)?;
+        fs::create_dir(&port)?;
+        symlink(&port, device.join("port"))?;
+        fs::write(device.join("devnum"), "9")?;
+        fs::write(device.join("authorized"), "1")?;
+        let counter = port.join("over_current_count");
+        fs::write(&counter, "0")?;
+        let cable = Cable {
+            name: "enx-mac".into(),
+            kind: Transport::Usb2,
+            driver: "cdc_ncm".into(),
+            up: true,
+            addresses: vec![],
+            usb_device: Some(device.clone()),
+        };
+        let selection = Selection::new(&cable, vec![], None)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut stream = TcpStream::connect(listener.local_addr()?)?;
+        let (_peer, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let guard = watch_carrier(&stream, selection, || true)?;
+        fs::write(&counter, "1")?;
+        // The USB device itself may disappear as the controller trips.
+        fs::rename(&device, root.path().join("gone"))?;
+        assert_eq!(stream.read(&mut [0])?, 0);
+        let error = guard
+            .finish(Err::<(), _>(anyhow::anyhow!("socket closed")))
+            .unwrap_err();
+        assert!(error.to_string().contains("overcurrent"), "{error:#}");
+        Ok(())
     }
 
     #[test]

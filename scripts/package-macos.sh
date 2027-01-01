@@ -37,7 +37,7 @@ assets="src/bin/usb-transfer-gui/assets"
 resources="$prepared/Contents/Resources"
 icons="$scratch/Transfer.iconset"
 mkdir -p "$prepared/Contents/MacOS" "$resources" "$icons"
-install -m 644 "$assets/Inter-LICENSE.txt" "$resources/Inter-LICENSE.txt"
+install -m 644 "$assets/Inter-LICENSE.txt" "$assets/Lucide-LICENSE.txt" "$resources/"
 # Use the same artwork in Finder and in the running app. Build both display
 # scales with macOS tools so packaging needs no additional dependencies.
 for size in 16 32 128 256 512; do

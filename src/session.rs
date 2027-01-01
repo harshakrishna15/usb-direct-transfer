@@ -13,6 +13,7 @@ use rustls::{
     SignatureScheme, StreamOwned,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use transfer::{Destination, Manifest, OfferPreview, Prepared, ResumeVerification, Summary};
 
+mod computer_name;
+
 const PROTOCOL: &[u8] = b"usb-direct-transfer/1";
 const PREVIEW_PROTOCOL: &[u8] = b"usb-direct-transfer/2";
 // Peers on version 3 can still pair through the prehashed version 2 protocol.
@@ -29,8 +32,18 @@ const STREAM_PROTOCOL: &[u8] = b"usb-direct-transfer/4";
 const PARALLEL_RESUME_PROTOCOL: &[u8] = b"usb-direct-transfer/5";
 const DEVICE_PROTOCOL: &[u8] = b"usb-direct-transfer/6";
 // Offered only on an automatically selected direct cable with no saved peer.
-// Both installs have to offer this mode. Existing pins always use version 6.
+// Both installs have to offer this mode. Existing pins use the device protocol.
 const FIRST_CABLE_PROTOCOL: &[u8] = b"usb-direct-transfer/7";
+// Optional counterparts of /5, /6 and /7. Each keeps its original pairing
+// rules and exchanges the USB rate inside TLS only after authorization.
+const RATE_PROTOCOL: &[u8] = b"usb-direct-transfer/8";
+const DEVICE_RATE_PROTOCOL: &[u8] = b"usb-direct-transfer/9";
+const FIRST_CABLE_RATE_PROTOCOL: &[u8] = b"usb-direct-transfer/10";
+// The same three pairing modes with a computer name after the rate. These
+// also work on Thunderbolt, which sends zero and ignores the remote rate.
+const NAME_PROTOCOL: &[u8] = b"usb-direct-transfer/11";
+const DEVICE_NAME_PROTOCOL: &[u8] = b"usb-direct-transfer/12";
+const FIRST_CABLE_NAME_PROTOCOL: &[u8] = b"usb-direct-transfer/13";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MIN_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,6 +55,8 @@ const OFFER_HEARTBEAT: Duration = Duration::from_secs(1);
 pub enum Command {
     Confirm(bool),
     ConfirmAndRemember,
+    /// Submit one batch. Sends in a paired session are offered in submission
+    /// order, with a separate approval and receipt for each batch.
     Send(Vec<PathBuf>),
     Approve(Option<PathBuf>),
     Disconnect,
@@ -65,11 +80,19 @@ pub enum Event {
         replacing: bool,
     },
     Remembered,
-    Paired,
+    Paired {
+        /// Display only. Pairing and recognition use the TLS identity.
+        peer_name: Option<String>,
+    },
     AwaitingApproval(bool),
     Incoming {
-        names: Vec<String>,
+        items: Vec<transfer::TransferItem>,
         bytes: u64,
+    },
+    Sending {
+        items: Vec<transfer::TransferItem>,
+        bytes: u64,
+        destination: Option<String>,
     },
     IncomingClosed {
         accepted: bool,
@@ -82,6 +105,7 @@ pub enum Event {
         receiving: bool,
         done: u64,
         total: u64,
+        file: Option<transfer::FileProgress>,
         sampled_at: Instant,
     },
     Completed {
@@ -171,7 +195,7 @@ pub fn start_desktop(
     let worker_control = Arc::clone(&control);
     thread::spawn(move || {
         let result = (|| {
-            let (stream, client, _link) =
+            let (stream, client, link) =
                 network::connect(&options, &worker_control.cancelled, |status| {
                     let event = match status {
                         network::ConnectStatus::Link(link) => Event::Link(link),
@@ -183,15 +207,15 @@ pub fn start_desktop(
                     emit(&updates, event);
                 })?;
             worker_control.attach(&stream)?;
-            run(
-                stream,
-                client,
+            link.finish(run(
+                (stream, client),
+                link.details(),
                 &destination,
                 &requests,
                 &updates,
                 &worker_control.cancelled,
                 store.as_ref().map(|store| (store, options.automatic())),
-            )
+            ))
         })();
         if let Err(error) = result
             && !worker_control.cancelled.load(Ordering::Relaxed)
@@ -305,8 +329,8 @@ impl ClientCertVerifier for CableCertificate {
     }
 }
 
-trait Io: Read + Write {}
-impl<T: Read + Write> Io for T {}
+trait Io: Read + Write + Send {}
+impl<T: Read + Write + Send> Io for T {}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Protocol {
@@ -321,6 +345,23 @@ impl Protocol {
     fn streaming(self) -> bool {
         matches!(self, Self::Streaming | Self::ParallelResume)
     }
+
+    fn allows_usb_features(self, transport: network::Transport) -> bool {
+        // An older Ubuntu peer may not share the rate with macOS. The
+        // transfer features still require explicit agreement by both sides.
+        self == Self::ParallelResume
+            && (matches!(
+                transport,
+                network::Transport::Usb2 | network::Transport::Usb3(_)
+            ) || (cfg!(target_os = "macos") && transport == network::Transport::Usb))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerDetails {
+    None,
+    Rate,
+    RateAndName,
 }
 
 struct Channel {
@@ -329,13 +370,49 @@ struct Channel {
     protocol: Protocol,
     peer: Option<Fingerprint>,
     first_cable: bool,
+    details: PeerDetails,
 }
 
 fn secure(
+    tcp: TcpStream,
+    client: bool,
+    identity: Option<&Identity>,
+    automatic: bool,
+    usb: bool,
+) -> Result<Channel> {
+    let mut versions = Vec::new();
+    let mut support = |named: &[u8], rate: &[u8], previous: &[u8]| {
+        versions.push(named.to_vec());
+        if usb {
+            versions.push(rate.to_vec());
+        }
+        versions.push(previous.to_vec());
+    };
+    if let Some(local) = identity {
+        if automatic && local.peer.is_none() {
+            support(
+                FIRST_CABLE_NAME_PROTOCOL,
+                FIRST_CABLE_RATE_PROTOCOL,
+                FIRST_CABLE_PROTOCOL,
+            );
+        }
+        support(DEVICE_NAME_PROTOCOL, DEVICE_RATE_PROTOCOL, DEVICE_PROTOCOL);
+    }
+    support(NAME_PROTOCOL, RATE_PROTOCOL, PARALLEL_RESUME_PROTOCOL);
+    versions.extend([
+        STREAM_PROTOCOL.to_vec(),
+        PREVIEW_PROTOCOL.to_vec(),
+        PROTOCOL.to_vec(),
+    ]);
+    handshake(tcp, client, identity, automatic, versions)
+}
+
+fn handshake(
     mut tcp: TcpStream,
     client: bool,
     identity: Option<&Identity>,
     automatic: bool,
+    versions: Vec<Vec<u8>>,
 ) -> Result<Channel> {
     tcp.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
     tcp.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
@@ -343,21 +420,20 @@ fn secure(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(CableCertificate(provider.signature_verification_algorithms));
     let label = b"EXPORTER-Channel-Binding";
-    let mut versions = vec![
-        PARALLEL_RESUME_PROTOCOL.to_vec(),
-        STREAM_PROTOCOL.to_vec(),
-        PREVIEW_PROTOCOL.to_vec(),
-        PROTOCOL.to_vec(),
-    ];
-    if let Some(local) = identity {
-        versions.insert(0, DEVICE_PROTOCOL.to_vec());
-        if automatic && local.peer.is_none() {
-            versions.insert(0, FIRST_CABLE_PROTOCOL.to_vec());
-        }
-    }
     let negotiated = |state: &rustls::CommonState| -> Result<_> {
-        let first_cable = state.alpn_protocol() == Some(FIRST_CABLE_PROTOCOL);
-        if first_cable || state.alpn_protocol() == Some(DEVICE_PROTOCOL) {
+        let (version, details) = match state.alpn_protocol() {
+            Some(FIRST_CABLE_NAME_PROTOCOL) => {
+                (Some(FIRST_CABLE_PROTOCOL), PeerDetails::RateAndName)
+            }
+            Some(DEVICE_NAME_PROTOCOL) => (Some(DEVICE_PROTOCOL), PeerDetails::RateAndName),
+            Some(NAME_PROTOCOL) => (Some(PARALLEL_RESUME_PROTOCOL), PeerDetails::RateAndName),
+            Some(FIRST_CABLE_RATE_PROTOCOL) => (Some(FIRST_CABLE_PROTOCOL), PeerDetails::Rate),
+            Some(DEVICE_RATE_PROTOCOL) => (Some(DEVICE_PROTOCOL), PeerDetails::Rate),
+            Some(RATE_PROTOCOL) => (Some(PARALLEL_RESUME_PROTOCOL), PeerDetails::Rate),
+            previous => (previous, PeerDetails::None),
+        };
+        let first_cable = version == Some(FIRST_CABLE_PROTOCOL);
+        if first_cable || version == Some(DEVICE_PROTOCOL) {
             let local = identity.context("Device identity was not enabled")?;
             let cert = state
                 .peer_certificates()
@@ -372,12 +448,12 @@ fn secure(
                 !first_cable || (automatic && local.peer.is_none()),
                 "Unexpected first-use pairing"
             );
-            Ok((Protocol::ParallelResume, Some(peer), first_cable))
+            Ok((Protocol::ParallelResume, Some(peer), first_cable, details))
         } else {
-            Ok((negotiated_protocol(state.alpn_protocol())?, None, false))
+            Ok((negotiated_protocol(version)?, None, false, details))
         }
     };
-    let (stream, material, protocol, peer, first_cable);
+    let (stream, material, protocol, peer, first_cable, details);
     if client {
         let builder = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -395,7 +471,7 @@ fn secure(
             ServerName::try_from("usb-transfer.local")?,
         )?;
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
-        (protocol, peer, first_cable) = negotiated(&conn)?;
+        (protocol, peer, first_cable, details) = negotiated(&conn)?;
         material = conn.export_keying_material([0; 32], label, Some(&[]))?;
         stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
     } else {
@@ -415,7 +491,7 @@ fn secure(
         config.alpn_protocols = versions;
         let mut conn = ServerConnection::new(Arc::new(config))?;
         conn.complete_io(&mut tcp).context("TLS handshake failed")?;
-        (protocol, peer, first_cable) = negotiated(&conn)?;
+        (protocol, peer, first_cable, details) = negotiated(&conn)?;
         material = conn.export_keying_material([0; 32], label, Some(&[]))?;
         stream = Box::new(StreamOwned::new(conn, tcp)) as Box<dyn Io>;
     }
@@ -425,6 +501,7 @@ fn secure(
         protocol,
         peer,
         first_cable,
+        details,
     })
 }
 
@@ -613,7 +690,10 @@ enum Frame<Batch = Manifest, Report = Summary> {
     Preview(OfferPreview),
     Offer(Batch),
     Waiting,
+    SaveFolder(String),
     Accept,
+    AcceptDeflate1M,
+    AcceptReuse1M,
     AcceptPrehashed,
     Decline,
     Receipt(Report),
@@ -668,6 +748,7 @@ fn write_receipt(stream: &mut impl Write, summary: &Summary) -> Result<()> {
             encode_frame(Frame::<Manifest>::Receipt(Summary {
                 additional_renamed: summary.renamed.len() - renamed.len(),
                 additional_skipped: summary.skipped.len() - skipped.len(),
+                reused_bytes: summary.reused_bytes,
                 renamed,
                 skipped,
             }))
@@ -713,9 +794,14 @@ fn read_frame(stream: &mut impl Read) -> Result<Frame> {
     serde_json::from_slice(&payload).context("Invalid transfer frame")
 }
 
-fn progress(updates: &Updates, receiving: bool) -> impl FnMut(u64, u64) + '_ {
+fn progress<'a>(
+    updates: &'a Updates,
+    receiving: bool,
+    manifest: &'a Manifest,
+) -> impl FnMut(transfer::CopyProgress) + 'a {
     let mut last = None;
-    move |done, total| {
+    let mut file_progress = manifest.progress_files();
+    move |transfer::CopyProgress { done, total, file }| {
         let now = Instant::now();
         if done == total || last.is_none_or(|at| now - at >= POLL_INTERVAL) {
             emit(
@@ -724,6 +810,7 @@ fn progress(updates: &Updates, receiving: bool) -> impl FnMut(u64, u64) + '_ {
                     receiving,
                     done,
                     total,
+                    file: file.and_then(&mut file_progress),
                     sampled_at: now,
                 },
             );
@@ -790,15 +877,40 @@ fn outgoing(
     stream.flush()?;
     drop(frame);
     emit(updates, Event::AwaitingApproval(true));
-    let prehashed = loop {
+    let mut destination = None;
+    let acceptance: Frame = loop {
         match read_frame(stream)? {
-            Frame::Accept => break false,
+            Frame::SaveFolder(folder)
+                if destination.is_none()
+                    && folder.len() <= transfer::MAX_FOLDER_LABEL
+                    && ready
+                        .as_ref()
+                        .is_some_and(|offer| !offer.batch.manifest.source_folders.is_empty()) =>
+            {
+                destination = Some(transfer::display_name(&folder));
+            }
+            Frame::Accept => break Frame::Accept,
+            Frame::AcceptReuse1M
+                if protocol == Protocol::ParallelResume
+                    && ready
+                        .as_ref()
+                        .is_some_and(|offer| offer.batch.manifest.reuse_1m) =>
+            {
+                break Frame::AcceptReuse1M;
+            }
+            Frame::AcceptDeflate1M
+                if ready
+                    .as_ref()
+                    .is_some_and(|offer| offer.batch.manifest.deflate_1m) =>
+            {
+                break Frame::AcceptDeflate1M;
+            }
             Frame::AcceptPrehashed
                 if ready
                     .as_ref()
                     .is_some_and(|offer| offer.batch.manifest.is_streaming()) =>
             {
-                break true;
+                break Frame::AcceptPrehashed;
             }
             Frame::Waiting => {
                 if let Some(preparation) = &preparation {
@@ -826,7 +938,7 @@ fn outgoing(
         }
     };
     emit(updates, Event::AwaitingApproval(false));
-    let PreparedOffer { batch, frame } = match ready {
+    let PreparedOffer { mut batch, frame } = match ready {
         Some(offer) => offer,
         None => {
             let preparation = preparation
@@ -843,7 +955,11 @@ fn outgoing(
         stream.flush()?;
     }
     drop(frame);
-    let batch = if prehashed {
+    // Both features are opt-in. A previous receiver may know only deflate.
+    batch.manifest.reuse_1m = matches!(acceptance, Frame::AcceptReuse1M);
+    batch.manifest.deflate_1m &=
+        matches!(acceptance, Frame::AcceptDeflate1M | Frame::AcceptReuse1M);
+    let batch = if matches!(acceptance, Frame::AcceptPrehashed) {
         let preparation = prepare_legacy_retry(batch, updates);
         let Some(PreparedOffer { batch, frame }) =
             wait_for_preparation(stream, updates, &preparation)?
@@ -856,17 +972,29 @@ fn outgoing(
     } else {
         batch
     };
+    emit(
+        updates,
+        Event::Sending {
+            items: batch.items(),
+            bytes: batch.bytes,
+            destination,
+        },
+    );
     transfer::send(
         stream,
         &batch,
         resume_verification(updates, protocol, false),
-        progress(updates, false),
+        progress(updates, false, &batch.manifest),
     )
     .context("Sending files failed")?;
     stream.flush()?;
     let Frame::Receipt(mut summary) = read_frame(stream)? else {
         bail!("Missing transfer receipt");
     };
+    ensure!(
+        summary.reused_bytes <= batch.bytes,
+        "Invalid reuse count in transfer receipt"
+    );
     for line in summary.renamed.iter_mut().chain(&mut summary.skipped) {
         *line = transfer::display_name(line);
     }
@@ -934,11 +1062,25 @@ fn incoming(
     preparation: &mut Preparation,
     cancelled: &AtomicBool,
 ) -> Result<bool> {
-    let (names, bytes) = match &offer {
-        IncomingOffer::Ready(manifest) => transfer::describe(manifest)?,
-        IncomingOffer::Preview(preview) => (preview.display_names()?, preview.bytes),
+    let (items, bytes) = match &offer {
+        IncomingOffer::Ready(manifest) => {
+            let bytes = transfer::describe(manifest)?;
+            (manifest.items(), bytes)
+        }
+        IncomingOffer::Preview(preview) => {
+            let items = preview
+                .display_names()?
+                .into_iter()
+                .map(|name| transfer::TransferItem {
+                    name,
+                    parent: None,
+                    size: None,
+                })
+                .collect();
+            (items, preview.bytes)
+        }
     };
-    emit(updates, Event::Incoming { names, bytes });
+    emit(updates, Event::Incoming { items, bytes });
     let deadline = Instant::now() + APPROVAL_TIMEOUT;
     let to = loop {
         match requests.recv_timeout(OFFER_HEARTBEAT) {
@@ -970,8 +1112,10 @@ fn incoming(
         }
         if Instant::now() >= deadline {
             write_frame(stream, Frame::Decline)?;
-            emit(updates, Event::IncomingClosed { accepted: false });
+            // Keep the error associated with the incoming offer. A local
+            // batch may already be preparing behind this prompt.
             emit(updates, Event::Error("The incoming offer expired.".into()));
+            emit(updates, Event::IncomingClosed { accepted: false });
             return Ok(true);
         }
         write_frame(stream, Frame::Waiting)?;
@@ -979,11 +1123,11 @@ fn incoming(
             match read_frame(stream)? {
                 Frame::Waiting => {}
                 Frame::Decline => {
-                    emit(updates, Event::IncomingClosed { accepted: false });
                     emit(
                         updates,
                         Event::Error("The sender could not prepare the batch.".into()),
                     );
+                    emit(updates, Event::IncomingClosed { accepted: false });
                     return Ok(true);
                 }
                 _ => bail!("Unexpected response while reviewing the offer"),
@@ -994,16 +1138,36 @@ fn incoming(
         IncomingOffer::Ready(manifest) => to.has_prehashed_progress(manifest)?,
         IncomingOffer::Preview(_) => false,
     };
+    let compressed = !prehashed
+        && preparation.usb_transport.is_some()
+        && matches!(&offer, IncomingOffer::Ready(m) if m.deflate_1m);
+    let reuse = !prehashed
+        && preparation.usb_transport.is_some()
+        && matches!(&offer, IncomingOffer::Ready(m) if m.reuse_1m);
+    // Only a desktop offer with folder labels understands this optional reply.
+    // Never disclose the chosen save folder before approval or on a decline.
+    if preparation.share_locations
+        && matches!(&offer, IncomingOffer::Ready(m) if !m.source_folders.is_empty())
+    {
+        let label = to.folder_label();
+        if label.len() <= transfer::MAX_FOLDER_LABEL {
+            write_frame(stream, Frame::SaveFolder(label))?;
+        }
+    }
     write_frame(
         stream,
         if prehashed {
             Frame::AcceptPrehashed
+        } else if reuse {
+            Frame::AcceptReuse1M
+        } else if compressed {
+            Frame::AcceptDeflate1M
         } else {
             Frame::Accept
         },
     )?;
     emit(updates, Event::IncomingClosed { accepted: true });
-    let manifest = match offer {
+    let mut manifest = match offer {
         IncomingOffer::Ready(initial) if prehashed => {
             let Some(manifest) = read_prehashed_offer(stream, updates)? else {
                 return Ok(true);
@@ -1020,13 +1184,15 @@ fn incoming(
             manifest
         }
     };
+    manifest.deflate_1m = compressed;
+    manifest.reuse_1m = reuse;
     let summary = transfer::receive(
         stream,
         &manifest,
         &to,
         cancelled,
         resume_verification(updates, preparation.protocol, true),
-        progress(updates, true),
+        progress(updates, true, &manifest),
     )
     .context("Receiving files failed")?;
     let receipt = (|| {
@@ -1071,12 +1237,23 @@ struct PreparedOffer {
 
 impl PreparedOffer {
     fn encode(mut batch: Prepared) -> Result<Self> {
-        let frame = match encode_frame(Frame::<&Manifest>::Offer(&batch.manifest)) {
-            Err(error) if frame_too_large(&error) && batch.omit_checkpoints() => {
-                encode_frame(Frame::<&Manifest>::Offer(&batch.manifest))
+        let frame = loop {
+            match encode_frame(Frame::<&Manifest>::Offer(&batch.manifest)) {
+                Err(error)
+                    if frame_too_large(&error) && !batch.manifest.source_folders.is_empty() =>
+                {
+                    batch.manifest.source_folders.clear();
+                }
+                Err(error) if frame_too_large(&error) && batch.manifest.reuse_1m => {
+                    batch.manifest.reuse_1m = false;
+                }
+                Err(error) if frame_too_large(&error) && batch.manifest.deflate_1m => {
+                    batch.manifest.deflate_1m = false;
+                }
+                Err(error) if frame_too_large(&error) && batch.omit_checkpoints() => {}
+                result => break result?,
             }
-            result => result,
-        }?;
+        };
         Ok(Self { batch, frame })
     }
 }
@@ -1112,24 +1289,35 @@ fn receive_preparation<T>(ready: &mpsc::Receiver<Result<T>>, wait: Duration) -> 
 
 #[derive(Default)]
 struct Preparation {
+    waiting: VecDeque<Vec<PathBuf>>,
     pending: Option<mpsc::Receiver<Result<OutgoingOffer>>>,
     cancelled: Arc<AtomicBool>,
     protocol: Protocol,
+    usb_transport: Option<network::Transport>,
+    share_locations: bool,
 }
 
 impl Preparation {
     fn queue(&mut self, paths: Vec<PathBuf>, updates: &Updates) {
+        self.waiting.push_back(paths);
+        self.start_next(updates);
+    }
+
+    fn start_next(&mut self, updates: &Updates) {
+        // Keep only paths for later batches. A slow scan or an incoming
+        // approval prompt must not discard subsequent send commands.
         if self.pending.is_some() {
-            emit(
-                updates,
-                Event::Status("A batch is already being prepared.".into()),
-            );
             return;
         }
+        let Some(paths) = self.waiting.pop_front() else {
+            return;
+        };
         let (ready, prepared) = mpsc::channel();
         self.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&self.cancelled);
         let protocol = self.protocol;
+        let usb_transport = self.usb_transport;
+        let share_locations = self.share_locations;
         self.pending = Some(prepared);
         emit(updates, Event::Status("Preparing files…".into()));
         let updates = updates.clone();
@@ -1160,6 +1348,16 @@ impl Preparation {
                         report(PreparationProgress::Checking { done, total });
                     })?;
                 }
+                if share_locations {
+                    batch.offer_locations();
+                }
+                if let Some(transport) = usb_transport {
+                    batch.manifest.offer_compression();
+                    batch.manifest.reuse_1m = batch.bytes > 0;
+                    if let network::Transport::Usb3(rate) = transport {
+                        batch.usb3_speed = Some(rate);
+                    }
+                }
                 PreparedOffer::encode(batch)
             })();
             if let Some(complete) = deferred {
@@ -1184,9 +1382,24 @@ impl Drop for Preparation {
     }
 }
 
+// AppleUSBDeviceNCM exposes the adapter on macOS without a reliable bus
+// speed. Prefer a measured local rate. Peer reports never choose an adapter,
+// change driver settings, or override a local measurement.
+fn exchange_rate(stream: &mut dyn Io, local: network::Transport) -> io::Result<network::Transport> {
+    stream.write_all(&local.usb_mbps().to_be_bytes())?;
+    stream.flush()?;
+    let mut rate = [0; 2];
+    stream.read_exact(&mut rate)?;
+    Ok(if local == network::Transport::Usb {
+        network::Transport::usb_rate(u16::from_be_bytes(rate))
+    } else {
+        local
+    })
+}
+
 fn run(
-    tcp: TcpStream,
-    client: bool,
+    (tcp, client): (TcpStream, bool),
+    (mut transport, interface): (network::Transport, &str),
     destination: &Path,
     requests: &mpsc::Receiver<Command>,
     updates: &Updates,
@@ -1197,7 +1410,13 @@ fn run(
     let device = pairing
         .map(|(s, _)| s.identity().map(|id| (s, id)))
         .transpose()?;
-    let mut channel = secure(tcp, client, device.as_ref().map(|(_, id)| id), automatic)?;
+    let mut channel = secure(
+        tcp,
+        client,
+        device.as_ref().map(|(_, id)| id),
+        automatic,
+        transport != network::Transport::Thunderbolt,
+    )?;
     if !authorize(&mut channel, device, requests, updates, cancelled)?
         || cancelled.load(Ordering::Relaxed)
     {
@@ -1206,17 +1425,38 @@ fn run(
     let Channel {
         mut stream,
         protocol,
+        details,
+        peer,
         ..
     } = channel;
-    emit(updates, Event::Paired);
+    if details != PeerDetails::None {
+        let detected = exchange_rate(&mut *stream, transport)?;
+        if detected != transport {
+            transport = detected;
+            emit(
+                updates,
+                Event::Link(network::LinkStatus::Using(transport, interface.to_owned())),
+            );
+        }
+    }
+    let peer_name = if details == PeerDetails::RateAndName {
+        computer_name::exchange(&mut *stream, &computer_name::local())?
+    } else {
+        None
+    };
+    emit(updates, Event::Paired { peer_name });
 
     let mut offer_turn = client;
     let mut preparation = Preparation {
+        waiting: VecDeque::new(),
         pending: None,
         cancelled: Arc::new(AtomicBool::new(false)),
         protocol,
+        usb_transport: protocol.allows_usb_features(transport).then_some(transport),
+        share_locations: peer.is_some(),
     };
     while !cancelled.load(Ordering::Relaxed) {
+        preparation.start_next(updates);
         // Keep the idle-turn limit while waking promptly for a local
         // command or a prepared batch.
         let deadline = Instant::now() + POLL_INTERVAL;
@@ -1289,8 +1529,8 @@ mod tests {
                 notified.send(events.try_recv().unwrap()).unwrap();
             })),
         };
-        emit(&updates, Event::Paired);
-        assert!(matches!(observed.try_recv(), Ok(Event::Paired)));
+        emit(&updates, Event::Paired { peer_name: None });
+        assert!(matches!(observed.try_recv(), Ok(Event::Paired { .. })));
     }
 
     struct Endpoint {
@@ -1339,6 +1579,22 @@ mod tests {
         to: PathBuf,
         store: Option<(PairingStore, bool)>,
     ) -> Endpoint {
+        endpoint_on(
+            socket,
+            client,
+            to,
+            store,
+            (network::Transport::Usb2, "test"),
+        )
+    }
+
+    fn endpoint_on(
+        socket: TcpStream,
+        client: bool,
+        to: PathBuf,
+        store: Option<(PairingStore, bool)>,
+        link: (network::Transport, &'static str),
+    ) -> Endpoint {
         let (commands, requests) = mpsc::channel();
         let (send, events) = mpsc::channel();
         let updates = Updates {
@@ -1348,8 +1604,8 @@ mod tests {
         let worker_socket = socket.try_clone().unwrap();
         thread::spawn(move || {
             if let Err(error) = run(
-                worker_socket,
-                client,
+                (worker_socket, client),
+                link,
                 &to,
                 &requests,
                 &updates,
@@ -1402,8 +1658,39 @@ mod tests {
         );
         right.commands.send(Command::Confirm(true)).unwrap();
         for peer in [left, right] {
-            peer.next(|event| matches!(event, Event::Paired).then_some(()));
+            peer.next(|event| matches!(event, Event::Paired { .. }).then_some(()));
         }
+    }
+
+    #[test]
+    fn sessions_without_device_pairing_do_not_share_folder_labels() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("example.txt");
+        fs::write(&file, b"data")?;
+        let (sender, receiver) = connected(temp.path());
+        pair(&sender, &receiver);
+        sender.commands.send(Command::Send(vec![file]))?;
+        let items = receiver.next(|event| match event {
+            Event::Incoming { items, .. } => Some(items),
+            _ => None,
+        });
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "example.txt");
+        assert!(items[0].parent.is_none());
+        receiver
+            .commands
+            .send(Command::Approve(Some(PathBuf::new())))?;
+        let destination = sender.next(|event| match event {
+            Event::Sending { destination, .. } => Some(destination),
+            _ => None,
+        });
+        assert!(destination.is_none());
+        sender.next(|event| matches!(event, Event::Completed { .. }).then_some(()));
+        assert_eq!(
+            fs::read(temp.path().join("right-output/example.txt"))?,
+            b"data"
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1466,6 +1753,87 @@ mod tests {
         }
 
         #[test]
+        fn desktop_routes_and_folder_sizes_match_the_approved_transfer() -> Result<()> {
+            use crate::ItemSize;
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path().canonicalize()?;
+            // A custom temporary directory can be under the user's home.
+            // Only paths shared with the other computer then use "~".
+            let displayed = std::env::home_dir()
+                .and_then(|home| base.strip_prefix(home).ok())
+                .map(|relative| Path::new("~").join(relative))
+                .unwrap_or_else(|| base.clone());
+            let a = PairingStore::new(base.join("a"));
+            let b = PairingStore::new(base.join("b"));
+            let (left, right) = cable(&base, &a, &b, [true, true]);
+            known(&left);
+            known(&right);
+            let folder = base.join("source/Trip");
+            let note = base.join("Notes.txt");
+            fs::create_dir_all(folder.join("Clips"))?;
+            fs::write(folder.join("first.png"), [1; 36])?;
+            fs::write(folder.join("Clips/video.mp4"), [2; 64])?;
+            fs::write(&note, b"notes")?;
+            let save = base.join("chosen");
+            fs::create_dir(&save)?;
+            left.commands.send(Command::Send(vec![folder, note]))?;
+            let (offered, bytes) = right.next(|event| match event {
+                Event::Incoming { items, bytes } => Some((items, bytes)),
+                _ => None,
+            });
+            assert_eq!(bytes, 105);
+            assert_eq!(offered.len(), 2);
+            assert_eq!(
+                offered[0].parent.as_deref(),
+                displayed.join("source").to_str()
+            );
+            assert_eq!(offered[0].name, "Trip");
+            assert_eq!(
+                offered[0].size,
+                Some(ItemSize::Folder {
+                    files: 2,
+                    bytes: 100
+                })
+            );
+            assert_eq!(offered[1].parent.as_deref(), displayed.to_str());
+            assert_eq!(offered[1].size, Some(ItemSize::File(5)));
+            assert!(!save.join("Trip").exists());
+            right.commands.send(Command::Approve(Some(save.clone())))?;
+            let (items, destination) = left.next(|event| match event {
+                Event::Sending {
+                    items,
+                    bytes: 105,
+                    destination,
+                } => Some((items, destination)),
+                _ => None,
+            });
+            assert_eq!(destination.as_deref(), displayed.join("chosen").to_str());
+            assert_eq!(items[0].size, offered[0].size);
+            assert_eq!(items[0].parent.as_deref(), base.join("source").to_str());
+            assert_eq!(items[1].parent.as_deref(), base.to_str());
+            for (peer, inbound) in [(&left, false), (&right, true)] {
+                let current = peer.next(|event| match event {
+                    Event::Progress {
+                        receiving,
+                        done: 105,
+                        total: 105,
+                        file: Some(file),
+                        ..
+                    } if inbound == receiving => Some(file),
+                    Event::Completed { .. } => panic!("Missing final file sample"),
+                    _ => None,
+                });
+                assert_eq!((current.root, current.number, current.count), (1, 3, 3));
+                assert_eq!(current.path, "Notes.txt");
+                assert_eq!((current.done, current.total), (5, 5));
+                peer.next(|event| matches!(event, Event::Completed { .. }).then_some(()));
+            }
+            assert_eq!(fs::read(save.join("Trip/Clips/video.mp4"))?, [2; 64]);
+            assert_eq!(fs::read(save.join("Notes.txt"))?, b"notes");
+            Ok(())
+        }
+
+        #[test]
         fn first_cable_is_mutual_and_never_replaces_a_saved_computer() -> Result<()> {
             let tmp = tempfile::tempdir()?;
             let base = tmp.path();
@@ -1513,7 +1881,7 @@ mod tests {
 
         fn known(peer: &Endpoint) {
             assert!(matches!(next(peer), Event::Remembered));
-            assert!(matches!(next(peer), Event::Paired));
+            assert!(matches!(next(peer), Event::Paired { .. }));
         }
 
         fn remember(base: &Path, a: &PairingStore, b: &PairingStore) -> Result<()> {
@@ -1608,8 +1976,8 @@ mod tests {
                 assert_eq!(code(&left, true), code(&right, false));
                 left.commands.send(Command::Confirm(true))?;
                 right.commands.send(Command::ConfirmAndRemember)?;
-                assert!(matches!(next(&left), Event::Paired));
-                assert!(matches!(next(&right), Event::Paired));
+                assert!(matches!(next(&left), Event::Paired { .. }));
+                assert!(matches!(next(&right), Event::Paired { .. }));
             }
             assert!(!c.remembered()?);
             let (left, right) = open(base, Some(&a), Some(&b));
@@ -1665,6 +2033,185 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn paired_reports_the_remote_name_only_with_a_compatible_peer() -> Result<()> {
+        use network::Transport::{Thunderbolt, Usb2};
+        let tmp = tempfile::tempdir()?;
+        for (link, version, expected) in [
+            (Usb2, NAME_PROTOCOL, Some("Zoë’s MacBook")),
+            (Thunderbolt, NAME_PROTOCOL, Some("Studio PC")),
+            (Usb2, RATE_PROTOCOL, None),
+            (Thunderbolt, PARALLEL_RESUME_PROTOCOL, None),
+        ] {
+            let (client, server) = loopback();
+            let app = endpoint_on(client, true, tmp.path().into(), None, (link, "test"));
+            let Channel {
+                mut stream,
+                binding,
+                ..
+            } = handshake(server, false, None, false, vec![version.to_vec()])?;
+            let code = app.next(|event| match event {
+                Event::PairCode(code) => Some(code),
+                _ => panic!("Expected code before sharing details"),
+            });
+            assert_eq!(code, pairing_code(binding));
+            app.commands.send(Command::Confirm(true))?;
+            loop {
+                let mut answer = [0];
+                stream.read_exact(&mut answer)?;
+                assert!(answer[0] <= 1);
+                stream.write_all(&[1])?;
+                stream.flush()?;
+                if answer == [1] {
+                    break;
+                }
+            }
+            if version != PARALLEL_RESUME_PROTOCOL {
+                exchange_rate(&mut *stream, link)?;
+            }
+            if let Some(name) = expected {
+                let received = computer_name::exchange(&mut *stream, name)?;
+                assert_eq!(received.unwrap_or_default(), computer_name::local());
+            }
+            let reported = app.next(|event| match event {
+                Event::Paired { peer_name } => Some(peer_name),
+                _ => None,
+            });
+            assert_eq!(reported.as_deref(), expected);
+            // Older peers must get the normal first frame without extra bytes.
+            assert!(matches!(read_frame(&mut stream)?, Frame::Idle));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn name_negotiation_preserves_pairing_modes_on_usb_and_thunderbolt() -> Result<()> {
+        let mut a = Identity::generate()?;
+        let mut b = Identity::generate()?;
+        for pinned in [false, true] {
+            if pinned {
+                a.peer = Some(b.fingerprint());
+                b.peer = Some(a.fingerprint());
+            }
+            for (client_usb, server_usb) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let (client, server) = loopback();
+                thread::scope(|scope| -> Result<()> {
+                    let dial = scope.spawn(|| secure(client, true, Some(&a), true, client_usb));
+                    let right = secure(server, false, Some(&b), true, server_usb)?;
+                    let left = dial.join().unwrap()?;
+                    assert_eq!(left.binding, right.binding);
+                    for (channel, other) in [(left, &b), (right, &a)] {
+                        assert!(channel.protocol == Protocol::ParallelResume);
+                        assert_eq!(channel.peer, Some(other.fingerprint()));
+                        assert_eq!(channel.first_cable, !pinned);
+                        assert_eq!(channel.details, PeerDetails::RateAndName);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rate_exchange_only_fills_in_an_unknown_usb_rate() -> Result<()> {
+        use network::{Transport::*, Usb3Speed::*};
+        for (local, peer, expected) in [
+            (Usb, 480u16, Usb2),
+            (Usb, 5000, Usb3(Gbps5)),
+            (Usb, 10000, Usb3(Gbps10)),
+            (Usb, 20000, Usb3(Gbps20)),
+            (Usb, 0, Usb),
+            (Usb, u16::MAX, Usb),
+            (Usb2, 20000, Usb2),
+            (Usb3(Gbps5), 480, Usb3(Gbps5)),
+            (Thunderbolt, 10000, Thunderbolt),
+        ] {
+            let mut io = io::Cursor::new([0; 4]);
+            io.get_mut()[2..].copy_from_slice(&peer.to_be_bytes());
+            assert_eq!(exchange_rate(&mut io, local)?, expected);
+            assert_eq!(&io.get_ref()[..2], &local.usb_mbps().to_be_bytes());
+        }
+        assert!(exchange_rate(&mut io::Cursor::new([0; 3]), Usb).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compression_requires_usb_and_agreement_in_both_directions() -> Result<()> {
+        use network::{Transport, Usb3Speed::*};
+        let protocol = Protocol::ParallelResume;
+        for usb in [
+            Transport::Usb2,
+            Transport::Usb3(Gbps5),
+            Transport::Usb3(Gbps10),
+            Transport::Usb3(Gbps20),
+        ] {
+            assert!(protocol.allows_usb_features(usb));
+            for old in [Protocol::Legacy, Protocol::Preview, Protocol::Streaming] {
+                assert!(!old.allows_usb_features(usb));
+            }
+        }
+        assert!(!protocol.allows_usb_features(Transport::Thunderbolt));
+        assert_eq!(
+            protocol.allows_usb_features(Transport::Usb),
+            cfg!(target_os = "macos")
+        );
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("example.txt");
+        let data = [b'a'; 8192];
+        fs::write(&source, data)?;
+        let (send, _events) = mpsc::channel();
+        let updates = Updates {
+            send,
+            notify: Arc::new(Mutex::new(|| {})),
+        };
+        for (advertise, unsolicited) in [
+            (false, Some(Frame::AcceptDeflate1M)),
+            (false, Some(Frame::AcceptReuse1M)),
+            (true, None),
+        ] {
+            let mut batch =
+                transfer::prepare(std::slice::from_ref(&source), &AtomicBool::new(false))?;
+            if advertise {
+                batch.manifest.offer_compression();
+            }
+            let offer = OutgoingOffer::Ready(PreparedOffer::encode(batch)?);
+            let (mut sender, mut receiver) = loopback();
+            sender.set_read_timeout(Some(Duration::from_secs(5)))?;
+            receiver.set_read_timeout(Some(Duration::from_secs(5)))?;
+            thread::scope(|scope| -> Result<()> {
+                let job = scope.spawn(|| outgoing(&mut sender, offer, &updates, protocol));
+                assert!(
+                    matches!(read_frame(&mut receiver)?, Frame::Offer(m) if m.deflate_1m == advertise)
+                );
+                if let Some(frame) = unsolicited {
+                    write_frame(&mut receiver, frame)?;
+                    let error = job.join().unwrap().unwrap_err();
+                    assert!(error.to_string().contains("Unexpected response"));
+                    return Ok(());
+                }
+                // A previous release ignores the optional field, requests file
+                // zero, and expects exactly the original payload before receipt.
+                write_frame(&mut receiver, Frame::Accept)?;
+                receiver.write_all(&1u32.to_be_bytes())?;
+                receiver.write_all(&0u32.to_be_bytes())?;
+                let mut raw = [0; 8192];
+                receiver.read_exact(&mut raw)?;
+                assert_eq!(raw, data);
+                receiver.write_all(&0u32.to_be_bytes())?;
+                write_frame(&mut receiver, Frame::Receipt(Summary::default()))?;
+                assert!(matches!(
+                    read_frame(&mut receiver)?,
+                    Frame::ReceiptConfirmed
+                ));
+                job.join().unwrap()
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -1899,7 +2446,7 @@ mod tests {
         control.attach(&receiver)?;
         thread::scope(|scope| -> Result<()> {
             scope.spawn(|| {
-                let result = secure(sender, true, None, false).and_then(
+                let result = secure(sender, true, None, false, false).and_then(
                     |Channel {
                          mut stream,
                          protocol,
@@ -1909,7 +2456,7 @@ mod tests {
                             &mut stream,
                             batch,
                             ResumeVerification::silent(protocol == Protocol::ParallelResume),
-                            |_, _| {},
+                            |_| {},
                         )
                     },
                 );
@@ -1919,7 +2466,7 @@ mod tests {
                 mut stream,
                 protocol,
                 ..
-            } = secure(receiver, false, None, false)?;
+            } = secure(receiver, false, None, false, false)?;
             let destination = Destination::open(output)?;
             let received = transfer::receive(
                 &mut stream,
@@ -1927,8 +2474,8 @@ mod tests {
                 &destination,
                 &control.cancelled,
                 ResumeVerification::silent(protocol == Protocol::ParallelResume),
-                |done, total| {
-                    if cancel_at(done, total) {
+                |sample| {
+                    if cancel_at(sample.done, sample.total) {
                         control.close(true);
                     }
                 },
@@ -1948,22 +2495,330 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
+    mod reuse {
+        use super::*;
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        const MIB: u64 = 1 << 20;
+
+        fn receipt(peer: &Endpoint) -> Summary {
+            peer.next(|event| match event {
+                Event::Completed { summary, .. } => Some(summary),
+                _ => None,
+            })
+        }
+
+        fn transfer(left: &Endpoint, right: &Endpoint, path: &Path, reused: u64) -> Result<()> {
+            left.commands.send(Command::Send(vec![path.to_owned()]))?;
+            right.approve_batch();
+            for peer in [right, left] {
+                assert_eq!(receipt(peer).reused_bytes, reused);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn paired_usb_peers_share_the_rate_and_reuse_files_in_both_directions() -> Result<()> {
+            use network::{LinkStatus, Transport::*, Usb3Speed::*};
+            for (client_knows, rate) in [
+                (true, Usb2),
+                (false, Usb3(Gbps5)),
+                (true, Usb3(Gbps10)),
+                (false, Usb3(Gbps20)),
+            ] {
+                let temp = tempfile::tempdir()?;
+                let root = temp.path();
+                let known = root.join("known");
+                let unknown = root.join("unknown");
+                fs::create_dir(&known)?;
+                fs::create_dir(&unknown)?;
+                let (a, b) = loopback();
+                let (a, b) = if client_knows { (a, b) } else { (b, a) };
+                let left = endpoint_on(a, client_knows, known.clone(), None, (rate, "usb0"));
+                let right = endpoint_on(b, !client_knows, unknown.clone(), None, (Usb, "en3"));
+                let code = |event| match event {
+                    Event::PairCode(code) => Some(code),
+                    _ => None,
+                };
+                assert_eq!(left.next(code), right.next(code));
+                left.commands.send(Command::Confirm(true))?;
+                right.commands.send(Command::Confirm(true))?;
+                let detected = right.next(|event| match event {
+                    Event::Link(LinkStatus::Using(kind, name)) => Some((kind, name)),
+                    Event::Paired { .. } => panic!("Paired before sharing the USB rate"),
+                    _ => None,
+                });
+                assert_eq!(detected, (rate, "en3".to_owned()));
+                for peer in [&left, &right] {
+                    peer.next(|event| matches!(event, Event::Paired { .. }).then_some(()));
+                }
+                let file = root.join("sample.bin");
+                let data = vec![0x8c; (5 * MIB + 19) as usize];
+                fs::write(&file, &data)?;
+                for (sender, receiver, dir) in [(&left, &right, unknown), (&right, &left, known)] {
+                    transfer(sender, receiver, &file, 0)?;
+                    transfer(sender, receiver, &file, data.len() as u64)?;
+                    assert_eq!(fs::read(dir.join("sample.bin"))?, data);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn identical_files_keep_metadata_and_changed_files_get_a_copy() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let (left, right) = connected(root);
+            pair(&left, &right);
+            let output = root.join("right-output");
+            // Exercise a prehashed file and a streaming file across a 64-block boundary.
+            for (name, blocks) in [("clip.mp4", 5), ("movie.mov", 70)] {
+                let src = root.join(name);
+                let dst = output.join(name);
+                let copy = output.join(name.replace('.', " (2)."));
+                let size = blocks * MIB + 13;
+                let original = fs::File::create(&src)?;
+                original.set_len(size)?;
+                original.write_all_at(b"video", 3 * MIB)?;
+                original.write_all_at(b"tail", size - 4)?;
+                fs::copy(&src, &dst)?;
+                fs::File::open(&dst)?
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(12_345))?;
+                let before = fs::metadata(&dst)?;
+                let source_time = original.metadata()?.modified()?;
+                transfer(&left, &right, &src, size)?;
+                assert!(!copy.exists());
+                let after = fs::metadata(&dst)?;
+                assert_eq!(after.ino(), before.ino());
+                assert_eq!(after.modified()?, before.modified()?);
+
+                let previous = fs::OpenOptions::new().write(true).open(&dst)?;
+                for offset in [0, (blocks - 1) * MIB + 1, size - 1] {
+                    previous.write_all_at(b"X", offset)?;
+                }
+                let untouched = fs::read(&dst)?;
+                let prior_time = previous.metadata()?.modified()?;
+                transfer(&left, &right, &src, (blocks - 2) * MIB)?;
+                assert!(fs::read(&copy)? == fs::read(&src)?);
+                assert_eq!(original.metadata()?.modified()?, source_time);
+                assert!(fs::read(&dst)? == untouched);
+                assert_eq!(fs::metadata(&dst)?.modified()?, prior_time);
+                assert!(transfer::pending(&output)?.is_empty());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn file_length_changes_reuse_only_complete_matching_ranges() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let (left, right) = connected(root);
+            pair(&left, &right);
+            let output = root.join("right-output");
+            for (name, incoming, existing, reused) in [
+                ("longer", 5 * MIB + 9, 3 * MIB + 1, 3 * MIB),
+                ("shorter", 2 * MIB + 7, 6 * MIB, 2 * MIB + 7),
+            ] {
+                let src = root.join(name);
+                let dst = output.join(name);
+                fs::File::create(&src)?.set_len(incoming)?;
+                fs::File::create(&dst)?.set_len(existing)?;
+                transfer(&left, &right, &src, reused)?;
+                assert_eq!(fs::metadata(&dst)?.len(), existing);
+                assert_eq!(fs::metadata(&src)?.len(), incoming);
+                assert!(fs::read(output.join(format!("{name} (2)")))? == fs::read(src)?);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn duplicate_folder_and_changed_tree_keep_separate_files() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let (left, right) = connected(root);
+            pair(&left, &right);
+            let folder = root.join("Movies");
+            let output = root.join("right-output");
+            let saved = output.join("Movies");
+            let new = output.join("Movies (2)");
+            let bytes = 33 * MIB;
+            let captions = 130_u64;
+            for directory in [&folder, &saved] {
+                fs::create_dir_all(directory.join("Season/empty"))?;
+                fs::File::create(directory.join("Season/video.mkv"))?.set_len(bytes)?;
+                fs::write(directory.join("zero"), [])?;
+                fs::write(directory.join("notes"), b"abc")?;
+                for n in 0..captions {
+                    fs::write(directory.join(format!("{n:03}.srt")), n.to_be_bytes())?;
+                }
+            }
+            transfer(&left, &right, &folder, bytes + 8 * captions + 3)?;
+            assert!(!new.exists());
+            fs::write(folder.join("notes"), b"new")?;
+            fs::write(folder.join("Season/new"), b"added")?;
+            transfer(&left, &right, &folder, bytes + 8 * captions)?;
+            assert!(new.join("Season/empty").is_dir());
+            assert!(
+                fs::read(new.join("Season/video.mkv"))?
+                    == fs::read(saved.join("Season/video.mkv"))?
+            );
+            assert_eq!(fs::read(new.join("notes"))?, b"new");
+            assert_eq!(fs::read(new.join("129.srt"))?, 129u64.to_be_bytes());
+            assert_eq!(fs::read(new.join("Season/new"))?, b"added");
+            assert_eq!(fs::read(saved.join("notes"))?, b"abc");
+            assert!(!saved.join("Season/new").exists());
+            Ok(())
+        }
+
+        #[test]
+        fn extra_local_entries_keep_an_otherwise_identical_folder_separate() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let (left, right) = connected(root);
+            pair(&left, &right);
+            let src = root.join("Clips");
+            let saved = root.join("right-output/Clips");
+            let copy = root.join("right-output/Clips (2)");
+            for directory in [&src, &saved] {
+                fs::create_dir(directory)?;
+                fs::File::create(directory.join("video.mp4"))?.set_len(3 * MIB)?;
+                fs::write(directory.join("info"), b"title")?;
+            }
+            fs::write(saved.join("extra"), b"keep")?;
+            transfer(&left, &right, &src, 3 * MIB + 5)?;
+            assert_eq!(fs::read(saved.join("extra"))?, b"keep");
+            assert!(!copy.join("extra").exists());
+            assert_eq!(fs::read(copy.join("info"))?, b"title");
+            assert_eq!(fs::metadata(copy.join("video.mp4"))?.len(), 3 * MIB);
+            Ok(())
+        }
+
+        #[test]
+        fn retry_combines_a_verified_prefix_with_matching_later_blocks() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let output = root.join("right-output");
+            fs::create_dir(&output)?;
+            let src = root.join("video.mkv");
+            let dst = output.join("video.mkv");
+            let size = 65 * MIB + 17;
+            fs::File::create(&src)?.set_len(size)?;
+            let previous = fs::File::create(&dst)?;
+            previous.set_len(size)?;
+            previous.write_all_at(b"different", 60 * MIB)?;
+            let paths = std::slice::from_ref(&src);
+            let mut batch = transfer::scan_batch(paths, &AtomicBool::new(false), |_, _| {})?;
+            batch.enable_streaming(paths)?;
+            batch.manifest.offer_compression();
+            batch.manifest.reuse_1m = true;
+            receive_until_canceled(&batch, &output, |done, _| done >= 40 * MIB)?;
+            let pending = transfer::pending(&output)?;
+            assert_eq!(pending.len(), 1);
+            let partial = output
+                .join(".usb-direct-transfer")
+                .join(&pending[0].id)
+                .join(".resume-0");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(partial)?
+                .write_all_at(b"bad", 17 * MIB)?;
+            // Resume with a faster connection. The generic peer learns the
+            // new rate during pairing without changing the staging key.
+            let (client, server) = loopback();
+            let left = endpoint_on(
+                client,
+                true,
+                root.to_owned(),
+                None,
+                (network::Transport::Usb, "en3"),
+            );
+            let right = endpoint_on(
+                server,
+                false,
+                output.clone(),
+                None,
+                (network::Transport::Usb3(network::Usb3Speed::Gbps10), "usb0"),
+            );
+            pair(&left, &right);
+            left.commands.send(Command::Send(vec![src.clone()]))?;
+            right.approve_batch();
+            let first = right.next(|event| match event {
+                Event::Progress {
+                    receiving: true,
+                    done,
+                    ..
+                } => Some(done),
+                _ => None,
+            });
+            assert_eq!(first, 16 * MIB);
+            for peer in [&right, &left] {
+                assert_eq!(receipt(peer).reused_bytes, size - first - MIB);
+            }
+            assert!(fs::read(output.join("video (2).mkv"))? == fs::read(&src)?);
+            assert!(fs::read(&dst)? != fs::read(&src)?);
+            assert!(transfer::pending(&output)?.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "assembles and verifies 4 GiB from sparse originals"]
+        fn changed_block_and_local_tail_above_four_gib() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let (left, right) = connected(root);
+            pair(&left, &right);
+            let output = root.join("right-output");
+            let src = root.join("large.bin");
+            let dst = output.join("large.bin");
+            let boundary = 4_u64 << 30;
+            let size = boundary + MIB + 9;
+            for path in [&src, &dst] {
+                let file = fs::File::create(path)?;
+                file.set_len(size)?;
+                file.write_all_at(b"unchanged", size - 9)?;
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&src)?
+                .write_all_at(b"new", boundary + 45)?;
+            transfer(&left, &right, &src, size - MIB)?;
+            let result = fs::File::open(output.join("large (2).bin"))?;
+            assert_eq!(result.metadata()?.len(), size);
+            let mut changed = [0; 3];
+            result.read_exact_at(&mut changed, boundary + 45)?;
+            assert_eq!(&changed, b"new");
+            fs::File::open(dst)?.read_exact_at(&mut changed, boundary + 45)?;
+            assert_eq!(changed, [0; 3]);
+            let mut tail = [0; 9];
+            result.read_exact_at(&mut tail, size - 9)?;
+            assert_eq!(&tail, b"unchanged");
+            assert!(transfer::pending(&output)?.is_empty());
+            Ok(())
+        }
+    }
+
     #[test]
     fn canceling_a_download_preserves_verified_files_and_checkpoints_for_retry() -> Result<()> {
-        retry_after_cancel(false, false)
+        retry_after_cancel(false, false, false)
     }
 
     #[test]
     fn streaming_retry_reuses_the_saved_prefix() -> Result<()> {
-        retry_after_cancel(true, false)
+        retry_after_cancel(true, false, false)
     }
 
     #[test]
     fn streaming_retry_keeps_checkpoints_before_damaged_data() -> Result<()> {
-        retry_after_cancel(true, true)
+        retry_after_cancel(true, true, false)
     }
 
-    fn retry_after_cancel(streaming: bool, damaged_prefix: bool) -> Result<()> {
+    #[test]
+    fn compressed_retry_validates_original_offsets_and_damaged_data() -> Result<()> {
+        retry_after_cancel(true, true, true)
+    }
+
+    fn retry_after_cancel(streaming: bool, damaged_prefix: bool, compressed: bool) -> Result<()> {
         use std::io::{Seek, SeekFrom};
 
         let temp = tempfile::tempdir()?;
@@ -1987,7 +2842,7 @@ mod tests {
         drop(large);
         let paths = std::slice::from_ref(&folder);
         let cancelled = AtomicBool::new(false);
-        let batch = if streaming {
+        let mut batch = if streaming {
             let mut batch = transfer::scan_batch(paths, &cancelled, |_, _| {})?;
             batch.enable_streaming(paths)?;
             batch
@@ -1995,6 +2850,12 @@ mod tests {
             transfer::prepare(paths, &cancelled)?
         };
 
+        if compressed {
+            batch.manifest.offer_compression();
+            // The retry uses the ordinary USB 2 endpoints below.
+            batch.usb3_speed = Some(network::Usb3Speed::Gbps20);
+            assert!(batch.manifest.deflate_1m);
+        }
         let stop = if damaged_prefix { 52 } else { 20 } * 1024 * 1024;
         receive_until_canceled(&batch, &output, |done, total| {
             done >= first.len() as u64 + stop && done < total
@@ -2124,6 +2985,92 @@ mod tests {
         });
         assert_eq!(fs::read(output.join("notes.txt"))?, data);
         assert!(transfer::pending(&output)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sends_queued_during_an_incoming_offer_keep_their_order_and_approvals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let source = |name: &str| root.join(name);
+        for name in [
+            "in.txt",
+            "first.txt",
+            "second.txt",
+            "third.txt",
+            "fourth.txt",
+        ] {
+            fs::write(source(name), name)?;
+        }
+        let (left, right) = connected(root);
+        pair(&left, &right);
+        left.commands.send(Command::Send(vec![source("in.txt")]))?;
+        right.next(|event| matches!(event, Event::Incoming { .. }).then_some(()));
+
+        // The first scan cannot become an outgoing offer until this incoming
+        // prompt closes. All three sends therefore reach the same preparation.
+        right
+            .commands
+            .send(Command::Send(vec![source("first.txt")]))?;
+        right
+            .commands
+            .send(Command::Send(vec![source("second.txt")]))?;
+        right.commands.send(Command::Send(vec![
+            source("third.txt"),
+            source("fourth.txt"),
+        ]))?;
+        right
+            .commands
+            .send(Command::Approve(Some(PathBuf::new())))?;
+        let received = |peer: &Endpoint| {
+            peer.next(|event| {
+                matches!(
+                    event,
+                    Event::Completed {
+                        receiving: true,
+                        ..
+                    }
+                )
+                .then_some(())
+            });
+        };
+        received(&right);
+        assert_eq!(fs::read(root.join("right-output/in.txt"))?, b"in.txt");
+
+        for batch in [
+            &["first.txt"][..],
+            &["second.txt"],
+            &["third.txt", "fourth.txt"],
+        ] {
+            let names = left.next(|event| match event {
+                Event::Incoming { items, .. } => {
+                    Some(items.into_iter().map(|item| item.name).collect::<Vec<_>>())
+                }
+                _ => None,
+            });
+            assert_eq!(names, batch);
+            for name in batch {
+                assert!(!root.join("left-output").join(name).exists());
+            }
+            left.commands.send(Command::Approve(Some(PathBuf::new())))?;
+            received(&left);
+            right.next(|event| {
+                matches!(
+                    event,
+                    Event::Completed {
+                        receiving: false,
+                        ..
+                    }
+                )
+                .then_some(())
+            });
+            for name in batch {
+                assert_eq!(
+                    fs::read(root.join("left-output").join(name))?,
+                    name.as_bytes()
+                );
+            }
+        }
         Ok(())
     }
 

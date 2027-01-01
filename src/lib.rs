@@ -6,11 +6,13 @@ mod transfer;
 
 pub use diagnostics::{CheckState, ConnectionCheck, ConnectionMonitor, ConnectionReport};
 pub use network::{
-    DISCOVERY_PORT, Interface, LinkStatus, MAC_USB_PRODUCT_IDS, Options, SESSION_PORT, Transport,
-    benchmark, doctor, interfaces, probe_peer,
+    CABLE_GUIDANCE, DISCOVERY_PORT, Interface, LinkStatus, MAC_USB_PRODUCT_IDS, Options,
+    SESSION_PORT, Transport, Usb3Speed, benchmark, doctor, interfaces, probe_peer,
 };
 pub use pairing::PairingStore;
 pub use session::{
     Command, Event, PreparationProgress, Session, start, start_desktop, start_with_notify,
 };
-pub use transfer::{Pending, Summary, discard, pending};
+pub use transfer::{
+    FileProgress, ItemSize, Pending, Summary, TransferItem, discard, display_path, pending,
+};

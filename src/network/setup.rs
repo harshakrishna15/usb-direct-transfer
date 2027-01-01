@@ -68,6 +68,11 @@ impl Setup {
             {
                 return selected.map(Step::Ready);
             }
+            if let [mac] = snapshot.usb.as_slice()
+                && let Some(reason) = &mac.blocked
+            {
+                anyhow::bail!("{reason}");
+            }
             if let Some(helper) = &mut self.helper {
                 helper.check()?;
                 ensure!(
@@ -172,6 +177,8 @@ mod tests {
             name: name.into(),
             kind,
             driver: "test".into(),
+            #[cfg(target_os = "linux")]
+            usb_device: None,
             up: true,
             addresses: vec![Address {
                 ip: format!("fe80::{index}").parse().unwrap(),
@@ -238,9 +245,32 @@ mod tests {
                 usb: vec![Candidate {
                     key: "3-4:11".into(),
                     available: true,
+                    blocked: None,
                 }],
                 ..Scan::default()
             }
+        }
+
+        #[test]
+        fn a_port_fault_blocks_authorization_and_does_not_affect_ready_thunderbolt() {
+            let mut setup = Setup::default();
+            let now = Instant::now();
+            let mut snapshot = mac();
+            let options = Options::default();
+            assert!(matches!(
+                setup.step(&snapshot, &options, now).unwrap(),
+                Step::Wait(LinkStatus::Checking)
+            ));
+            snapshot.usb[0].blocked = Some("USB overcurrent".into());
+            assert!(setup.step(&snapshot, &options, now + USB_SETTLE).is_err());
+            assert!(setup.helper.is_none());
+            snapshot
+                .cables
+                .push(cable("tb0", Transport::Thunderbolt, 7));
+            assert!(matches!(
+                setup.step(&snapshot, &options, now + USB_SETTLE).unwrap(),
+                Step::Ready(link) if link.transport == Transport::Thunderbolt
+            ));
         }
 
         #[test]
@@ -275,6 +305,7 @@ mod tests {
             snapshot.usb.push(Candidate {
                 key: "3-1:13".into(),
                 available: true,
+                blocked: None,
             });
             assert!(setup.step(&snapshot, &auto, now).is_err());
             snapshot.usb.pop();

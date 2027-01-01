@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream one regular file of any type over a temporary Apple USB link.
+"""Stream files and folders over a temporary Apple USB link without an archive.
 
 Run this on Ubuntu. Paste the printed commands into macOS Terminal.
 Use only with a trusted Mac. The transfer is unencrypted.
@@ -15,10 +15,10 @@ from pathlib import Path
 import re
 import secrets
 import select
-import shlex
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,11 +33,32 @@ LIMIT = DEFAULT_MAX_GIB * GIB
 CHUNK = 256 * 1024
 SYNC_INTERVAL = 64 * MIB
 RESERVE = 64 * MIB
-PROGRESS_INTERVAL = 2
 MAX_NAME_BYTES = 255
 PORT = 48393
 WAIT = 300
-START = "Connect the Mac and run ./scripts/usb-link.sh in a separate Ubuntu terminal."
+START = ("Use an undamaged USB-C to USB-C data cable directly between the computers. "
+         "Run ./scripts/usb-link.sh in a separate Ubuntu terminal.")
+
+
+def check_usb_port(device):
+    """Also reject faults on an adapter left running by an older helper."""
+    if "." in device.name:
+        raise ConnectionError("Use a direct USB connection without a hub or dock.")
+    if (device / "authorized").read_text().strip() != "1":
+        raise ConnectionError("Linux has not authorized this USB device.")
+    port = device / "port"
+    for path in (port, port / "peer"):
+        try:
+            count = (path / "over_current_count").read_text().strip()
+        except FileNotFoundError:
+            continue  # Optional kernel telemetry.
+        if count != "0":
+            raise ConnectionError("USB overcurrent history is nonzero or invalid. "
+                                  "Unplug if safe and inspect the cable and ports.")
+    with suppress(FileNotFoundError):
+        role = (port / "connector" / "data_role").read_text().strip()
+        if role != "host" and "[host]" not in role.split():
+            raise ConnectionError("Ubuntu must be the USB data host. Check the cable and ports.")
 
 
 def usb_identity(name):
@@ -57,6 +78,7 @@ def usb_identity(name):
             or (device / "idProduct").read_text().strip() not in {"1902", "1903", "1905"}
             or (device / "devnum").read_text().strip() != number):
         raise ValueError("Mac disconnected or changed. " + START)
+    check_usb_port(device)
     for offset, kind in enumerate(("02", "0a")):
         interface = device / f"{port}:1.{int(pair) + offset}"
         if ((interface / "driver").readlink().name != "usbfs"
@@ -97,10 +119,12 @@ class Cable:
         try:
             if usb_identity(self.name) == self.identity:
                 return
+        except ConnectionError:
+            raise
         except (OSError, ValueError):
             pass
         raise ConnectionError("USB cable disconnected or adapter changed. "
-                              "Reconnect, restart the helper and use a fresh Mac command.")
+                              "Check the helper for any power warnings before reconnecting.")
 
     def wait_for_enter(self):
         print("\nWhen the Mac says Receiving, press Enter here on Ubuntu to send.", flush=True)
@@ -166,213 +190,38 @@ class Cable:
                     raise failed[0]
 
 
-def mac_block(peer, session, source=None, *, return_copy=True, limit=LIMIT):
-    """Make one self-contained command for the Mac's zsh or bash.
-
-    The identifier separates attempts on a reused port. It is sent in clear
-    text and is not a substitute for authenticated pairing.
-    """
-    if not re.fullmatch(r"[0-9a-f]{32}", session) or not re.fullmatch(r"[0-9a-f:]+", peer):
+def mac_block(peer, session, mode, limit=LIMIT, *, installed=False):
+    """Print an inspectable, self-contained command or invoke an existing Mac copy."""
+    if (not re.fullmatch(r"[0-9a-f]{32}", session) or not re.fullmatch(r"[0-9a-f:]+", peer)
+            or mode not in {"send", "receive", "roundtrip"}):
         raise ValueError("Invalid USB transfer parameters.")
-    # A single process owns both the listener and the connected socket.
-    # Closing the listener immediately after accept avoids a stale queue.
-    # Use the scoped IPv6 address as-is, without DNS or a wildcard fallback.
-    intro = r'''(
-set -o pipefail
+    helper = Path(__file__).with_name("usb-mac.pl").read_text(encoding="utf-8")
+    args = f'"$addr" {PORT} {session} {mode} {limit} {WAIT}'
+    start = r'''(
 umask 077
 addr=$(ifconfig | awk '$1=="inet6" && index($2,"%s%%")==1 {print $2; exit}')
 [ -n "$addr" ] || { echo "USB address unavailable. Reconnect and retry."; exit 1; }
-id=%s
-listen_usb() {
-  /usr/bin/perl -e '
-    use strict;
-    use IO::Select;
-    use Socket qw(AF_INET6 SOCK_STREAM SOL_SOCKET SO_REUSEADDR AI_NUMERICHOST getaddrinfo);
-    my ($addr, $port, $wait) = @ARGV;
-    my ($err, $ai) = getaddrinfo($addr, $port, {
-      family => AF_INET6, socktype => SOCK_STREAM, flags => AI_NUMERICHOST
-    });
-    die "Invalid USB address\n" if $err;
-    socket(my $server, AF_INET6, SOCK_STREAM, 0) or die $!;
-    setsockopt($server, SOL_SOCKET, SO_REUSEADDR, 1) or die $!;
-    bind($server, $ai->{addr}) && listen($server, 1) or die $!;
-    $SIG{ALRM} = sub { die "USB timeout\n" };
-    alarm $wait;
-    accept(my $peer, $server) or die $!;
-    close $server;
-    binmode STDIN;
-    binmode STDOUT;
-    binmode $peer;
-    my $inputs = IO::Select->new(\*STDIN, $peer);
-    COPY: while (1) {
-      alarm 45;
-      for my $src ($inputs->can_read) {
-        my $sending = fileno($src) == 0;
-        my $n = sysread($src, my $buf, 65536);
-        defined $n or die $!;
-        if (!$n) {
-          last COPY unless $sending;
-          $inputs->remove($src);
-          shutdown($peer, 1);
-          next;
-        }
-        my $dst = $sending ? $peer : \*STDOUT;
-        for (my $pos = 0; $pos < $n;) {
-          my $sent = syswrite($dst, $buf, $n - $pos, $pos) or die $!;
-          $pos += $sent;
-        }
-      }
-    }
-  ' "$addr" %d "$1"
-}
-''' % (peer, session, PORT)
-    # Strip progress dots before bounding the receipt. Neither the shell nor
-    # the relay holds the file in memory. One extra byte detects growth.
-    upload = r'''if [ ! -f "$f" ] || [ -L "$f" ] || [ "$(wc -c < "$f")" -ne "$n" ]; then
-  echo "Selected file changed. Retry with a fresh command."
-  exit 1
-fi
-echo "Sending to Ubuntu over USB"
-if reply=$({ printf 'DATA %s\n%s\n%s\n' "$id" "$n" "$digest" && head -c "$((n + 1))" < "$f" && printf 'END %s\n' "$id"; } | listen_usb 30 | LC_ALL=C tr -d '.' | head -c 80) &&
-   [ "$reply" = "SAVED $id" ]; then
-  echo "Ubuntu verified and saved the file."
-else
-  echo "Save unconfirmed. Check Ubuntu before retrying."
-  exit 1
-fi
-'''
-    if source is None:
-        # Append a slash in AppleScript so shell command substitution cannot
-        # strip trailing newlines from a selected path. Send only the basename,
-        # hex-encoded so no filename can inject a protocol line.
-        return intro + r'''f=$(osascript -e 'return (POSIX path of (choose file with prompt "Choose a non-sensitive file to send to Ubuntu")) & "/"') || exit 1
-f=${f%%/}
-if [ ! -f "$f" ] || [ -L "$f" ]; then
-  echo "Choose one regular file. Zip folders before sending."
-  exit 1
-fi
-name_hex=$(/usr/bin/perl -e 'print unpack("H*", shift)' -- "${f##*/}") || exit 1
-n=$(wc -c < "$f" | tr -d '[:space:]') || exit 1
-[ "$n" -le %d ] || { echo "File exceeds the %d GiB limit. Increase --max-gib on Ubuntu."; exit 1; }
-reply=$(printf 'OFFER %%s\n%%s\n%%s\n' "$id" "$n" "$name_hex" | listen_usb 30 | head -c 80)
-[ "$reply" = "GET $id" ] || { echo "No matching request. Check Ubuntu and try again."; exit 1; }
-echo "Checking file before sending..."
-digest=$(head -c "$((n + 1))" < "$f" | shasum -b -a 256 | cut -d' ' -f1) || exit 1
-''' % (limit, limit // GIB) + upload + ")"
-    if not re.fullmatch(r"[0-9a-f]{64}", source.digest) or not 0 <= source.size <= limit:
-        raise ValueError("Invalid file size or checksum.")
-    filename = copy_name(source.path.name)
-    receive = r'''n=%d
-digest=%s
-d=$(mktemp -d "$HOME/Downloads/USB-XXXXXX") || exit 1
-f="$d"/%s
-part=$(mktemp "$d/.incoming-XXXXXX") || { rmdir "$d"; exit 1; }
-trap 'rm -f "$part"; rmdir "$d" 2>/dev/null || true' EXIT
-trap 'exit 1' HUP INT TERM
-free_kib=$(df -Pk "$d" | awk 'END {print $4}') || exit 1
-[ "$free_kib" -ge %d ] || { echo "Not enough free space in Downloads."; exit 1; }
-printf 'Receiving %%s bytes into %%s\n' "$n" "$f"
-if printf 'READY %%s\n' "$id" | listen_usb %d | (IFS= read -r tag && [ "$tag" = "FILE $id" ] && head -c "$((n + 1))") > "$part" &&
-   [ "$(wc -c < "$part")" -eq "$n" ] &&
-   echo "Verifying received file..." &&
-   [ "$(shasum -b -a 256 < "$part" | cut -d' ' -f1)" = "$digest" ] &&
-   [ ! -e "$f" ] && [ ! -L "$f" ] && ln "$part" "$f"; then
-  echo "Verified on Mac."
-else
-  echo "Transfer stopped. No unverified file was published."
-  exit 1
-fi
-''' % (source.size, source.digest, shlex.quote(filename), (source.size + RESERVE + 1023) // 1024, WAIT)
-    reply = upload if return_copy else r'''printf 'SAVED %s\n' "$id" | listen_usb 30 >/dev/null
-'''
-    return intro + receive + reply + 'open -R "$f"\n)'
+''' % peer
+    if installed:
+        digest = hashlib.sha256(helper.encode()).hexdigest()
+        return start + f'''tool="$HOME/Downloads/usb-mac.pl"
+[ -f "$tool" ] && [ ! -L "$tool" ] || {{ echo "Place a regular copy of usb-mac.pl in Downloads."; exit 1; }}
+[ "$(shasum -b -a 256 < "$tool" | cut -d' ' -f1)" = {digest} ] || {{ echo "Check the version of $tool"; exit 1; }}
+/usr/bin/perl "$tool" {args}
+)'''
+    return start + f"/usr/bin/perl - {args} <<'USB_MAC_SCRIPT'\n{helper}\nUSB_MAC_SCRIPT\n)"
 
 
 def expect(stream, verb, session):
-    if stream.readline(80) != f"{verb} {session}\n".encode():
+    # The listener identifies the attempt without giving an unexpected
+    # first connection the token needed to request a selected folder.
+    tag = hashlib.sha256(session.encode()).hexdigest() if verb == "READY" else session
+    if stream.readline(80) != f"{verb} {tag}\n".encode():
         raise ValueError("Interrupted transfer or unexpected Mac command. Start a fresh transfer.")
 
 
 def request(sock, verb, session):
     sock.sendall(f"{verb} {session}\n".encode())
-
-
-@contextmanager
-def followup(cable, size=0):
-    # Retry only an empty second connection during listener handoff.
-    # After a single byte arrives the response must verify, or we stop.
-    # The Mac hashes the file between connections. Allow even a slow disk
-    # (1 MiB/s), while continuing to check for cable removal during connect.
-    deadline = time.monotonic() + 30 + size / MIB
-    while (remaining := deadline - time.monotonic()) > 0:
-        with cable.connection(remaining) as (sock, stream):
-            try:
-                ready = stream.peek(1)
-            except (ConnectionResetError, ConnectionAbortedError):
-                ready = False
-            if ready:
-                yield sock, stream
-                return
-        time.sleep(0.25)
-    raise TimeoutError("Mac did not confirm the transfer.")
-
-
-class Source(NamedTuple):
-    path: Path
-    size: int
-    digest: str
-    identity: tuple
-
-
-def stream_file(reader, size, phase, write=None):
-    """Hash and copy raw bytes by length, leaving the protocol trailer unread."""
-    digest = hashlib.sha256()
-    done = 0
-    show = size >= MIB and sys.stderr.isatty()
-    next_update = 0
-    try:
-        while done < size:
-            chunk = reader.read(min(CHUNK, size - done))
-            if not chunk:
-                raise ValueError("File ended before the expected byte count.")
-            digest.update(chunk)
-            if write is not None:
-                count = write(chunk)
-                if count is not None and count != len(chunk):
-                    raise OSError("Incomplete local write.")
-            done += len(chunk)
-            if show and (time.monotonic() >= next_update or done == size):
-                print(f"\r{phase} {done / MIB:,.1f} / {size / MIB:,.1f} MiB ({done / size:.1%})",
-                      file=sys.stderr, end="", flush=True)
-                next_update = time.monotonic() + 1
-    finally:
-        if show:
-            print(file=sys.stderr)
-    return digest.hexdigest()
-
-
-def source_identity(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def prepare_source(path, limit=LIMIT, *, expected=None, write=None):
-    """Scan before printing the Mac command, then stream the same file on send."""
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Choose one regular file on Ubuntu. Zip folders before sending.")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as inp:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError("Choose one regular file on Ubuntu.")
-        check_size(before.st_size, limit)
-        identity = source_identity(before)
-        if expected and identity != expected.identity:
-            raise ValueError("The source changed before sending. Start a fresh transfer.")
-        digest = stream_file(inp, before.st_size, "Sending" if write else "Checking", write)
-        if (inp.read(1) or identity != source_identity(os.fstat(fd))
-                or (expected and digest != expected.digest)):
-            raise ValueError("The file changed during reading. Save it and retry.")
-    return Source(path, before.st_size, digest, identity)
 
 
 def check_size(size, limit):
@@ -381,24 +230,21 @@ def check_size(size, limit):
                          "Use --max-gib before the command to increase it.")
 
 
-def read_size(stream):
-    line = stream.readline(32)
-    if not re.fullmatch(rb"[ \t]*[0-9]+\n", line):
-        raise ValueError("Invalid file size from Mac.")
-    return int(line)
+def check_space(folder, size):
+    if shutil.disk_usage(folder).free < size + RESERVE:
+        raise OSError(f"Not enough free space in {folder}. Allow the file size plus "
+                      f"{RESERVE // MIB} MiB.")
 
 
-def copy_name(name, label=""):
-    """Make a single, visible filename, keeping extensions when adding a label."""
+def copy_name(name, label="", *, nested=False):
+    """Preserve dotfiles within a folder. Keep standalone downloads visible."""
     if name in {"", ".", ".."} or "/" in name or "\0" in name:
         raise ValueError("Expected one filename without a directory.")
     name = "".join(c if c.isprintable() and c not in "\\:" else "_" for c in name)
-    if name.startswith("."):
+    if name.startswith(".") and not nested:
         name = "received" + name
     if not label and len(name.encode()) <= MAX_NAME_BYTES:
         return name
-    # Keep compound extensions such as .tar.gz together. Never split a
-    # multi-byte character or let a long name hide the collision number.
     suffix = "".join(Path(name).suffixes)
     if len(suffix.encode()) > 64:
         suffix = Path(name).suffix
@@ -409,146 +255,306 @@ def copy_name(name, label=""):
     return stem + label + suffix
 
 
-def read_name(stream):
-    # macOS names can expand in UTF-8. Bound the metadata separately from
-    # the file and never accept a path selected by the other computer.
-    line = stream.readline(2049)
-    if not re.fullmatch(rb"(?:[0-9a-f]{2}){1,1024}\n", line):
-        raise ValueError("Invalid filename from Mac.")
-    try:
-        name = bytes.fromhex(line.decode("ascii")).decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ValueError("Invalid filename from Mac.") from error
-    if "\\" in name:
-        raise ValueError("Expected one filename without a directory.")
-    return copy_name(name)
+# The same framing is used by usb-mac.pl. Each parent is an earlier directory
+# index, never a path. Index 0 is the private staging folder. The tree hash
+# covers the header, ordered records, names and each file's binary SHA-256.
+HEADER = struct.Struct("!4sIQ")    # magic, entry count, total file bytes
+RECORD = struct.Struct("!cIBQ")    # D/F, parent index, name bytes, file bytes
+MAX_ITEMS = 1_000_000
+MAX_TOTAL = 2**63 - 1
 
 
-def check_space(folder, size):
-    if shutil.disk_usage(folder).free < size + RESERVE:
-        raise OSError(f"Not enough free space in {folder}. Allow the file size plus "
-                      f"{RESERVE // MIB} MiB.")
+class Entry(NamedTuple):
+    path: Path
+    parent: int
+    name: str
+    kind: bytes
+    size: int
+    identity: tuple
 
 
-def save_new(folder, filename, stream, session, size, expected, check_link, *, sock=None):
-    """Stage the body on disk. Only complete, verified files get a final name."""
-    if read_size(stream) != size:
-        raise ValueError("Mac file size changed. Nothing saved on Ubuntu.")
-    digest = stream.readline(80)
-    if not re.fullmatch(rb"[a-f0-9]{64}\n", digest):
-        raise ValueError("Invalid checksum from Mac.")
-    check_space(folder, size)
-    with tempfile.NamedTemporaryFile(dir=folder, prefix=".usb-file-", suffix=".part") as part:
-        # A single final fsync can take longer than the Mac's receipt timeout
-        # if several GiB are still in the page cache. Drain it incrementally.
-        pending = 0
-        next_report = time.monotonic() + PROGRESS_INTERVAL
+class Selection(NamedTuple):
+    entries: list
+    size: int
 
-        def write_chunk(chunk):
-            nonlocal pending, next_report
-            written = part.write(chunk)
-            pending += written
-            # The Mac can finish queueing the file before Ubuntu drains the
-            # TCP buffers. Keep the receipt channel alive only on progress.
-            if sock is not None and time.monotonic() >= next_report:
-                sock.sendall(b".")
-                next_report = time.monotonic() + PROGRESS_INTERVAL
-            if pending >= SYNC_INTERVAL:
-                part.flush()
-                os.fdatasync(part.fileno())
-                pending = 0
-            return written
 
-        actual = stream_file(stream, size, "Receiving", write_chunk)
-        expect(stream, "END", session)
-        if actual.encode() != digest[:64]:
-            raise ValueError("Mismatched checksum. Nothing saved on Ubuntu.")
-        if expected and actual != expected.digest:
-            raise ValueError("Returned bytes differ. Nothing saved on Ubuntu.")
-        part.flush()
-        os.fsync(part.fileno())
-        check_link()
-        # Link on the same filesystem without replacing anything, including
-        # an existing file or a dangling symlink.
-        for n in range(1000):
-            path = folder / copy_name(filename, f"-{n}" if n else "")
-            try:
-                os.link(part.name, path)
-            except FileExistsError:
-                continue
-            break
+def source_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def prepare_sources(paths, limit=LIMIT):
+    """Index an ordered forest without following links or reading file bodies."""
+    entries = []
+    total = 0
+    roots = set()
+    # Iteration avoids Python recursion limits on deeply nested folders.
+    work = [(Path(os.path.abspath(p)), 0) for p in reversed(paths)]
+    while work:
+        path, parent = work.pop()
+        if len(entries) >= MAX_ITEMS:
+            raise ValueError(f"Select at most {MAX_ITEMS:,} files and folders per transfer.")
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            kind, size = b"D", 0
+        elif stat.S_ISREG(info.st_mode):
+            kind, size = b"F", info.st_size
+            check_size(size, limit)
         else:
-            raise ValueError("No available destination filename.")
+            raise ValueError(f"Symbolic link or special file is unsupported: {path!s}")
+        name = copy_name(path.name, nested=bool(parent))
+        if not parent:
+            base = name
+            number = 1
+            while name in roots:
+                name = copy_name(base, f"-{number}")
+                number += 1
+            roots.add(name)
+        entries.append(Entry(path, parent, name, kind, size, source_identity(info)))
+        total += size
+        if total > MAX_TOTAL:
+            raise ValueError("The combined size is too large.")
+        if kind == b"D":
+            children = sorted(path.iterdir(), reverse=True)
+            work.extend((child, len(entries)) for child in children)
+    if not entries:
+        raise ValueError("Choose at least one file or folder.")
+    return Selection(entries, total)
+
+
+def check_source(entry, info):
+    if source_identity(info) != entry.identity:
+        raise ValueError(f"Source changed during transfer: {entry.path}. Start a fresh transfer.")
+
+
+class Progress:
+    def __init__(self, phase, total, count):
+        self.phase, self.total, self.count = phase, total, count
+        self.done = self.next_update = 0
+        self.show = (total >= MIB or count > 1) and sys.stderr.isatty()
+
+    def update(self, amount, index):
+        self.done += amount
+        if self.show and time.monotonic() >= self.next_update:
+            self.display(index)
+            self.next_update = time.monotonic() + 1
+
+    def display(self, index):
+        fraction = self.done / self.total if self.total else index / self.count
+        print(f"\r{self.phase} {index:,}/{self.count:,} items  "
+              f"{self.done / MIB:,.1f} / {self.total / MIB:,.1f} MiB ({fraction:.1%})",
+              file=sys.stderr, end="", flush=True)
+
+    def finish(self):
+        if self.show:
+            self.display(self.count)
+            print(file=sys.stderr)
+
+
+def stream_file(reader, size, write, progress, index):
+    """Hash and copy exactly size bytes. The next byte belongs to the protocol."""
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = reader.read(min(CHUNK, remaining))
+        if not chunk:
+            raise ValueError("File ended before the expected byte count.")
+        digest.update(chunk)
+        written = write(chunk)
+        if written is not None and written != len(chunk):
+            raise OSError("Incomplete local write.")
+        remaining -= len(chunk)
+        progress.update(len(chunk), index)
+    return digest.digest()
+
+
+def exact(stream, length):
+    data = stream.read(length)
+    if len(data) != length:
+        raise ValueError("Incomplete transfer. No unverified copy was published.")
+    return data
+
+
+def send_tree(sock, stream, session, selection):
+    count = len(selection.entries)
+    header = HEADER.pack(b"UDT2", count, selection.size)
+    sock.sendall(header)
+    expect(stream, "GET", session)
+    tree = hashlib.sha256(header)
+    progress = Progress("Sending", selection.size, count)
+    for index, entry in enumerate(selection.entries, 1):
+        check_source(entry, entry.path.lstat())
+        name = entry.name.encode("utf-8")
+        record = RECORD.pack(entry.kind, entry.parent, len(name), entry.size) + name
+        sock.sendall(record)
+        tree.update(record)
+        if entry.kind == b"F":
+            fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as inp:
+                check_source(entry, os.fstat(fd))
+                digest = stream_file(inp, entry.size, sock.sendall, progress, index)
+                check_source(entry, os.fstat(fd))
+            check_source(entry, entry.path.lstat())
+            sock.sendall(digest)
+            tree.update(digest)
+        progress.update(0, index)
+    progress.finish()
+    sock.sendall(tree.digest())
+    request(sock, "END", session)
+    expect(stream, "SAVED", session)
+    return tree.digest()
+
+
+def sync_folder(folder):
     directory = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
     try:
         os.fsync(directory)
-    except OSError as error:
-        raise OSError(f"Verified copy created at {path}, but directory sync failed.") from error
     finally:
         os.close(directory)
-    return path, actual
+
+
+def publish(stage, single, returned):
+    """Publish one file exclusively, or replace a new, empty reservation."""
+    if single is not None:
+        name = copy_name(single.name, "-returned" if returned else "")
+        for n in range(1000):
+            path = stage.parent / copy_name(name, f"-{n}" if n else "")
+            try:
+                os.link(single, path)
+                return path
+            except FileExistsError:
+                continue
+        raise ValueError("No available destination filename.")
+    prefix = "USB-returned-" if returned else "USB-"
+    target = Path(tempfile.mkdtemp(dir=stage.parent, prefix=prefix))
+    try:
+        os.replace(stage, target)
+    except BaseException:
+        with suppress(OSError):
+            target.rmdir()
+        raise
+    return target
+
+
+def receive_file(stream, path, size, progress, index):
+    pending = 0
+    with path.open("xb", buffering=0) as out:
+        os.fchmod(out.fileno(), 0o600)
+
+        def write_chunk(chunk):
+            nonlocal pending
+            written = out.write(chunk)
+            pending += written
+            if pending >= SYNC_INTERVAL:
+                os.fdatasync(out.fileno())
+                pending = 0
+            return written
+
+        digest = stream_file(stream, size, write_chunk, progress, index)
+        if digest != exact(stream, 32):
+            raise ValueError(f"Mismatched checksum for {path.name}. Nothing saved on Ubuntu.")
+        os.fsync(out.fileno())
+    return digest
+
+
+def receive_tree(sock, stream, session, folder, limit, check_link, expected=None):
+    header = exact(stream, HEADER.size)
+    magic, count, total = HEADER.unpack(header)
+    if magic != b"UDT2" or not 1 <= count <= MAX_ITEMS or total > MAX_TOTAL:
+        raise ValueError("Invalid selection from Mac.")
+    if total > count * limit:
+        check_size(total, limit)
+    check_space(folder, total)
+    print(f"Receiving {count:,} items ({total:,} bytes).", flush=True)
+    tree = hashlib.sha256(header)
+    progress = Progress("Receiving", total, count)
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".usb-incoming-") as temp:
+        stage = Path(temp)
+        dirs = {0: stage}
+        single = None
+        request(sock, "GET", session)
+        for index in range(1, count + 1):
+            record = exact(stream, RECORD.size)
+            kind, parent, length, size = RECORD.unpack(record)
+            if (kind not in (b"D", b"F") or parent not in dirs or length == 0
+                    or (kind == b"D" and size) or size > total - progress.done):
+                raise ValueError("Invalid file or folder record from Mac.")
+            check_size(size, limit)
+            raw = exact(stream, length)
+            name = raw.decode("utf-8")
+            if name != copy_name(name, nested=True):
+                raise ValueError("Invalid filename from Mac.")
+            tree.update(record + raw)
+            path = dirs[parent] / name
+            if kind == b"D":
+                path.mkdir(mode=0o700)
+                dirs[index] = path
+            else:
+                tree.update(receive_file(stream, path, size, progress, index))
+                if count == 1:
+                    single = path
+            progress.update(0, index)
+        if progress.done != total or exact(stream, 32) != tree.digest():
+            raise ValueError("Incorrect total size or selection checksum. Nothing saved on Ubuntu.")
+        expect(stream, "END", session)
+        if expected is not None and expected != tree.digest():
+            raise ValueError("Returned selection differs. Nothing saved on Ubuntu.")
+        progress.finish()
+        for directory in reversed(dirs.values()):
+            sync_folder(directory)
+        check_link()
+        saved = publish(stage, single, expected is not None)
+    try:
+        sync_folder(folder)
+    except OSError as error:
+        raise OSError(f"Verified copy created at {saved}, but directory sync failed.") from error
+    print(f"Verified {total:,} bytes. Saved {saved.absolute()}", flush=True)
+    request(sock, "SAVED", session)
+    return saved
 
 
 def transfer(cable, session, mode, original, folder, limit=LIMIT):
     if mode == "receive":
-        print("\nWaiting up to 5 minutes for the Mac file. Ctrl+C cancels.", flush=True)
-        with cable.connection(WAIT) as (sock, stream):
-            expect(stream, "OFFER", session)
-            size = read_size(stream)
-            check_size(size, limit)
-            filename = read_name(stream)
-            check_space(folder, size)
-            request(sock, "GET", session)
-        print(f"Waiting for the Mac to calculate the checksum for {filename} ({size:,} bytes).",
-              flush=True)
+        print("\nWaiting up to 5 minutes for the Mac selection. Ctrl+C cancels.", flush=True)
     else:
-        size = original.size
-        check_size(size, limit)
         cable.wait_for_enter()
         if mode == "roundtrip":
-            filename = copy_name(original.path.name, "-returned")
-            check_space(folder, size)
-        with cable.connection(10) as (sock, stream):
-            expect(stream, "READY", session)
-            request(sock, "FILE", session)
-            prepare_source(original.path, limit, expected=original, write=sock.sendall)
-            sock.shutdown(socket.SHUT_WR)
-        print("Waiting for the Mac to verify and save the file.", flush=True)
-
-    # A clean TCP close alone does not mean the Mac saved a complete file.
-    with followup(cable, size) as (sock, stream):
-        if mode == "send":
-            expect(stream, "SAVED", session)
-            print(f"Mac verified and saved {size:,} bytes.")
-            return
-        expect(stream, "DATA", session)
-        path, digest = save_new(folder, filename, stream, session, size, original, cable.check,
-                                sock=sock)
-        print(f"Verified {size:,} bytes. Saved {path.absolute()}", flush=True)
-        print(f"SHA-256 {digest}")
-        request(sock, "SAVED", session)
+            check_space(folder, original.size)
+    with cable.connection(WAIT if mode == "receive" else 10) as (sock, stream):
+        expect(stream, "READY", session)
+        request(sock, mode.upper(), session)
+        expected = None
+        if mode != "receive":
+            expected = send_tree(sock, stream, session, original)
+            print(f"Mac verified and saved {original.size:,} bytes.", flush=True)
+        if mode != "send":
+            return receive_tree(sock, stream, session, folder, limit, cable.check, expected)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--interface", default="udtusb0")
     parser.add_argument("--max-gib", type=int, default=DEFAULT_MAX_GIB, metavar="N",
-                        help="maximum size of one file in GiB (default %(default)s)")
+                        help="maximum size of each file in GiB (default %(default)s)")
     parser.add_argument("--preview", action="store_true", help="print the Mac command and exit")
+    parser.add_argument("--mac-helper", action="store_true",
+                        help="print a short command for an existing ~/Downloads/usb-mac.pl on the Mac")
     modes = parser.add_subparsers(dest="mode", required=True)
-    receive = modes.add_parser("receive", help="choose a file on the Mac to send to Ubuntu")
+    receive = modes.add_parser("receive", help="choose files and folders on the Mac to send to Ubuntu")
     receive.add_argument("--to", type=Path, default=Path.home() / "Downloads")
-    send = modes.add_parser("send", help="send an Ubuntu file to the Mac")
-    send.add_argument("file", type=Path)
-    loop = modes.add_parser("roundtrip", help="send an Ubuntu file to the Mac and get it back")
-    loop.add_argument("file", type=Path)
+    for name, purpose in (("send", "send files and folders to the Mac"),
+                          ("roundtrip", "send a selection to the Mac and verify a returned copy")):
+        mode = modes.add_parser(name, help=purpose)
+        mode.add_argument("paths", type=Path, nargs="+", metavar="PATH")
+        if name == "roundtrip":
+            mode.add_argument("--to", type=Path, help="where to save the returned selection")
     args = parser.parse_args()
-    # Leave room for a one-byte overrun check in signed shell arithmetic.
     if not 1 <= args.max_gib < 2**33:
         parser.error("--max-gib must be a whole number from 1 to 8589934591")
     limit = args.max_gib * GIB
-    original = None if args.mode == "receive" else prepare_source(args.file, limit)
-    folder = args.to if original is None else original.path.parent
+    original = None if args.mode == "receive" else prepare_sources(args.paths, limit)
+    folder = args.to if original is None else original.entries[0].path.parent
+    if args.mode == "roundtrip" and args.to is not None:
+        folder = args.to
     if args.mode != "send" and (not folder.is_dir() or not os.access(folder, os.W_OK)):
         raise ValueError("Choose an existing, writable destination folder.")
     if args.mode == "roundtrip":
@@ -556,12 +562,12 @@ def main():
     cable = Cable(args.interface)
     session = secrets.token_hex(16)
     print("Plain TCP over USB. Use only non-sensitive files with a trusted Mac.")
+    if original:
+        print(f"Selected {len(original.entries):,} items ({original.size:,} bytes).")
     print("Paste this block into Mac Terminal:\n")
-    print(mac_block(cable.mac, session, original, return_copy=args.mode == "roundtrip",
-                    limit=limit), flush=True)
-    if args.preview:
-        return
-    transfer(cable, session, args.mode, original, folder, limit)
+    print(mac_block(cable.mac, session, args.mode, limit, installed=args.mac_helper), flush=True)
+    if not args.preview:
+        transfer(cable, session, args.mode, original, folder, limit)
 
 
 if __name__ == "__main__":

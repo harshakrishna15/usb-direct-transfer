@@ -3,6 +3,10 @@
 use crate::wire::{BENCH_DISCOVERY, DISCOVERY, DISCOVERY_PORT, DISCOVERY_V6, SESSION_PORT};
 use anyhow::{Result, ensure};
 pub const MAX_FRAME: usize = 1514;
+pub const BASE_BLOCK: usize = 16 * 1024;
+pub const USB2_BLOCK: usize = 32 * 1024;
+// Largest whole number of 1024-byte SuperSpeed packets that fits NTB16.
+pub const SUPER_BLOCK: usize = 63 * 1024;
 
 pub struct Format {
     pub rx_size: usize,
@@ -23,12 +27,18 @@ fn put(b: &mut [u8], at: usize, value: usize) {
 }
 
 impl Format {
+    #[cfg(test)]
     pub fn parse(p: &[u8]) -> Result<Self> {
+        Self::with_limit(p, USB2_BLOCK)
+    }
+
+    pub fn with_limit(p: &[u8], limit: usize) -> Result<Self> {
+        let limit = limit.min(SUPER_BLOCK);
         ensure!(p.len() == 28 && word(p, 0) == 28, "Invalid NCM parameters");
         ensure!(p[2] & 1 != 0, "The Mac does not offer NTB16");
         let size = |i| u32::from_le_bytes(p[i..i + 4].try_into().unwrap()) as usize;
-        let rx_size = size(4).min(16384);
-        let tx_size = size(16).min(16384);
+        let rx_size = size(4).min(limit);
+        let tx_size = size(16).min(limit);
         ensure!(rx_size >= 2048 && tx_size >= 2048, "NCM buffers too small");
         let divisor = word(p, 20);
         let remainder = word(p, 22);
@@ -40,9 +50,16 @@ impl Format {
             );
         }
         ensure!(remainder < divisor, "Invalid NCM payload remainder");
+        let frame_limit = if tx_size > USB2_BLOCK {
+            64
+        } else if tx_size > BASE_BLOCK {
+            32
+        } else {
+            16
+        };
         let max_frames = match word(p, 26) {
-            0 => 16,
-            n => n.min(16),
+            0 => frame_limit,
+            n => n.min(frame_limit),
         };
         let format = Self {
             rx_size,
@@ -125,6 +142,7 @@ pub fn decode(block: &[u8], mut deliver: impl FnMut(&[u8]) -> Result<()>) -> Res
     // Limit both chaining and amplification even for a broken USB device.
     let mut ranges = [(0, 0); 128];
     let mut count = 0;
+    let mut highest_end = 0;
     let mut tables = [(0, 0); 8];
     let mut table_count = 0;
     while table != 0 {
@@ -160,13 +178,19 @@ pub fn decode(block: &[u8], mut deliver: impl FnMut(&[u8]) -> Result<()>) -> Res
                 count < ranges.len() && start >= 12 && bytes >= 14 && start + bytes <= len,
                 "Invalid Ethernet datagram"
             );
-            for &(first, last) in &ranges[..count] {
-                ensure!(
-                    start >= last || start + bytes <= first,
-                    "Overlapping Ethernet datagrams"
-                );
+            // Sequential frames in a large NTB need only one bounds check.
+            // Unordered frames still have to clear every preceding range.
+            let end = start + bytes;
+            if start < highest_end {
+                for &(first, last) in &ranges[..count] {
+                    ensure!(
+                        start >= last || end <= first,
+                        "Overlapping Ethernet datagrams"
+                    );
+                }
             }
-            ranges[count] = (start, start + bytes);
+            highest_end = highest_end.max(end);
+            ranges[count] = (start, end);
             count += 1;
         }
         ensure!(terminated, "Unterminated NDP16");
@@ -297,6 +321,85 @@ mod tests {
     }
 
     #[test]
+    fn larger_blocks_obey_both_direction_and_datagram_limits() {
+        let mut p = params();
+        p[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        p[16..20].copy_from_slice(&49152u32.to_le_bytes());
+        for (limit, expected) in [(0, 21), (3, 3), (128, 21)] {
+            put(&mut p, 26, limit);
+            let format = Format::parse(&p).unwrap();
+            assert_eq!((format.rx_size, format.tx_size), (32768, 32768));
+            let mut block = vec![0; format.tx_size];
+            let mut frames = 0u8;
+            let n = format
+                .encode(&mut block, 4, 512, |out| {
+                    frames += 1;
+                    out.fill(frames);
+                    Ok(MAX_FRAME)
+                })
+                .unwrap();
+            assert_eq!(frames, expected);
+            assert!(n <= format.tx_size && !n.is_multiple_of(512));
+            let mut seen = 0;
+            decode(&block[..n], |frame| {
+                seen += 1;
+                assert_eq!(frame, [seen; MAX_FRAME]);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, expected);
+        }
+        p[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        let format = Format::parse(&p).unwrap();
+        assert_eq!((format.rx_size, format.tx_size), (4096, 32768));
+    }
+
+    #[test]
+    fn superspeed_blocks_have_bounded_16_bit_offsets_and_1024_byte_padding() {
+        let mut p = params();
+        p[4..8].copy_from_slice(&65536_u32.to_le_bytes());
+        p[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let format = Format::with_limit(&p, usize::MAX).unwrap();
+        assert_eq!((format.rx_size, format.tx_size), (SUPER_BLOCK, SUPER_BLOCK));
+        let mut block = vec![0; SUPER_BLOCK];
+        let mut sent = 0;
+        let n = format
+            .encode(&mut block, 1, 1024, |out| {
+                sent += 1;
+                out.fill(sent);
+                Ok(MAX_FRAME)
+            })
+            .unwrap();
+        assert_eq!(sent, 42);
+        assert!(n > USB2_BLOCK && n <= SUPER_BLOCK && !n.is_multiple_of(1024));
+        assert_eq!(word(&block, 8), n);
+        let mut received = 0;
+        decode(&block[..n], |frame| {
+            received += 1;
+            assert_eq!(frame, [received; MAX_FRAME]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(received, sent);
+
+        // The device's smaller limit wins independently in each direction.
+        p[4..8].copy_from_slice(&16384_u32.to_le_bytes());
+        p[16..20].copy_from_slice(&49152_u32.to_le_bytes());
+        put(&mut p, 26, 1);
+        let format = Format::with_limit(&p, SUPER_BLOCK).unwrap();
+        assert_eq!((format.rx_size, format.tx_size), (16384, 49152));
+        let bytes = 1024 - format.frame_offset(format.table_end());
+        let n = format
+            .encode(&mut block, 2, 1024, |out| {
+                out[..bytes].fill(8);
+                Ok(bytes)
+            })
+            .unwrap();
+        assert_eq!(n, 1025);
+        assert_eq!(block[1024], 0);
+    }
+
+    #[test]
     fn validates_negotiation_and_pads_full_packets() {
         let mut p = params();
         for i in 0..p.len() {
@@ -334,6 +437,37 @@ mod tests {
         .unwrap();
         put(&mut block, 24, 16);
         assert!(decode(&block[..n], |_| panic!("accepted overlapping data")).is_err());
+    }
+
+    #[test]
+    fn unordered_frames_still_check_all_previous_ranges_before_delivery() {
+        let format = Format::parse(&params()).unwrap();
+        let mut block = vec![0; format.tx_size];
+        let mut count = 0;
+        let n = format
+            .encode(&mut block, 1, 512, |out| {
+                if count == 3 {
+                    return Ok(0);
+                }
+                count += 1;
+                out[..64].fill(count);
+                Ok(64)
+            })
+            .unwrap();
+        let first = word(&block, 20);
+        let second = word(&block, 24);
+        put(&mut block, 20, second);
+        put(&mut block, 24, first);
+        let mut frames = Vec::new();
+        decode(&block[..n], |frame| {
+            frames.push(frame[0]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames, [2, 1, 3]);
+        // Overlaps the first entry, even though it follows the second.
+        put(&mut block, 28, second + 1);
+        assert!(decode(&block[..n], |_| panic!("delivered an invalid NTB")).is_err());
     }
 
     #[test]

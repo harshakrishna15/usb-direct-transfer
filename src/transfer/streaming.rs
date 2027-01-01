@@ -1,7 +1,7 @@
 use super::{
-    CHUNK, Entry, FileIdentity, Kind, Modified, PUBLISHED, Prepared, ReadWrite, ResumeVerification,
-    Source, StagedFile, copy_and_hash_payload, copy_hashed, copy_payload, display_path, is_regular,
-    metadata_if_present, open_regular, preparation_pulse, preparing_pulse, read_integer,
+    CHUNK, CopyProgress, Entry, FileIdentity, Kind, Modified, PUBLISHED, Prepared, ReadWrite,
+    ResumeVerification, Source, StagedFile, copy_hashed, delta, display_path, is_regular,
+    metadata_if_present, open_regular, payload, preparation_pulse, preparing_pulse, read_integer,
     read_prepared, resume, staging_batch, sync_directory, write_integer,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -197,11 +197,18 @@ fn verify_in_parallel(
 pub(super) fn send(
     stream: &mut impl ReadWrite,
     batch: &Prepared,
+    reuse: &delta::Outgoing,
     mut resume: ResumeVerification<impl FnMut(u64, u64) + Send>,
-    mut progress: impl FnMut(u64, u64),
+    mut progress: impl FnMut(CopyProgress),
 ) -> Result<()> {
     let entries: Vec<_> = batch.manifest.entries().collect();
     let offered = read_proposals(stream, &entries, resume.parallel)?;
+    ensure!(
+        offered
+            .iter()
+            .all(|o| !reuse.get(&o.index).is_some_and(|b| b.skip)),
+        "Duplicate file in resume request"
+    );
     let planned = offered
         .iter()
         .filter_map(|file| file.checkpoints.last().map(|(bytes, _)| bytes))
@@ -242,15 +249,26 @@ pub(super) fn send(
     }
 
     let total = batch.bytes;
-    let mut complete = accepted.values().map(|prefix| prefix.bytes).sum();
-    progress(complete, total);
-    let mut payload = vec![0; CHUNK];
+    let mut complete: u64 = accepted.values().map(|prefix| prefix.bytes).sum();
+    for (&index, blocks) in reuse {
+        if blocks.skip
+            && let Kind::File { bytes, .. } = entries[index].kind
+        {
+            complete += bytes;
+        }
+    }
+    let mut copy = CopyProgress::start(complete, total, &mut progress);
+    let mut output =
+        payload::Sender::new(stream, buffer, batch.manifest.deflate_1m, batch.usb3_speed);
     for (index, entry) in entries.into_iter().enumerate() {
         let Kind::File { bytes, .. } = entry.kind else {
             continue;
         };
         let prefix = accepted.remove(&index);
-        if prefix.as_ref().is_some_and(|prefix| prefix.bytes == bytes) {
+        let blocks = reuse.get(&index);
+        if blocks.is_some_and(|b| b.skip)
+            || prefix.as_ref().is_some_and(|prefix| prefix.bytes == bytes)
+        {
             continue;
         }
         let source = batch.sources[index]
@@ -264,22 +282,21 @@ pub(super) fn send(
         } else {
             (0, digest::Context::new(&digest::SHA256))
         };
-        copy_and_hash_payload(
-            bytes - offset,
-            &mut buffer,
-            &mut hasher,
-            |reference| send_verified_chunk(&mut file, stream, reference, &mut payload),
-            |count| {
-                complete += count;
-                progress(complete, total);
-                Ok(())
-            },
-        )
-        .with_context(|| format!("Cannot copy {}", display_path(&source.path)))?;
+        output
+            .file(
+                &mut file,
+                bytes - offset,
+                true,
+                blocks.map(|b| (b, offset)),
+                &mut hasher,
+                copy.copying(index, offset, &mut progress),
+            )
+            .with_context(|| format!("Cannot copy {}", display_path(&source.path)))?;
         check_source(&file, source, bytes, entry.modified)?;
-        stream.write_all(hasher.finish().as_ref())?;
+        output.wire.write_all(hasher.finish().as_ref())?;
     }
-    stream.flush()?;
+    output.wire.flush()?;
+    drop(output);
     ensure!(
         read_prepared(stream)? == PUBLISHED,
         "Missing publication confirmation"
@@ -287,28 +304,12 @@ pub(super) fn send(
     Ok(())
 }
 
-fn send_verified_chunk(
-    source: &mut (impl Read + Seek),
-    stream: &mut impl Write,
-    reference: &mut [u8],
-    payload: &mut [u8],
-) -> io::Result<()> {
-    // Keep the reference bytes for the file hash and send the second read.
-    source.read_exact(reference)?;
-    // Read this range again while it is still likely to be in the page cache.
-    source.seek_relative(-(reference.len() as i64))?;
-    let payload = &mut payload[..reference.len()];
-    source.read_exact(payload)?;
-    if payload != reference {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Source changed between reads",
-        ));
-    }
-    stream.write_all(payload)
-}
-
-fn check_source(file: &File, source: &Source, bytes: u64, modified: Modified) -> Result<()> {
+pub(super) fn check_source(
+    file: &File,
+    source: &Source,
+    bytes: u64,
+    modified: Modified,
+) -> Result<()> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.len() == bytes
@@ -362,15 +363,15 @@ fn verify_saved_file(before: &Metadata, file: &File) -> Result<()> {
 }
 
 pub(super) fn receive(
-    stream: &mut impl ReadWrite,
+    input: &mut payload::Receiver<impl ReadWrite>,
     stage: &Path,
     files: Vec<StagedFile<'_>>,
     total: u64,
-    cancelled: &AtomicBool,
     mut resume: Option<ResumeVerification<impl FnMut(u64, u64)>>,
-    mut progress: impl FnMut(u64, u64),
+    mut progress: impl FnMut(CopyProgress),
 ) -> Result<()> {
-    let mut buffer = vec![0; CHUNK];
+    let cancelled = input.cancelled;
+    let stream = &mut *input.wire;
     let mut next_pulse = Instant::now() + Duration::from_secs(1);
     let parallel_resume = resume.as_ref().is_some_and(|resume| resume.parallel);
     let mut plans = Vec::new();
@@ -411,7 +412,7 @@ pub(super) fn receive(
             writer.flush()?;
         }
         for (index, plan) in plans {
-            let saved = hash_saved(plan, &mut buffer, |count, checkpoint| {
+            let saved = hash_saved(plan, &mut input.buffer, |count, checkpoint| {
                 preparing_pulse(&mut writer, &mut next_pulse, cancelled)?;
                 if count > 0 {
                     checked(count);
@@ -471,26 +472,20 @@ pub(super) fn receive(
         );
     }
 
-    let mut complete = accepted.values().map(|saved| saved.prefix.bytes).sum();
-    progress(complete, total);
+    let complete = total - files.iter().map(|file| file.bytes).sum::<u64>()
+        + accepted
+            .values()
+            .map(|saved| saved.prefix.bytes)
+            .sum::<u64>();
+    let mut copy = CopyProgress::start(complete, total, &mut progress);
     let mut small_files = staging_batch::Batch::default();
     let received = (|| -> Result<()> {
         for file in files {
             ensure!(!cancelled.load(Ordering::Relaxed), "Download canceled");
             let saved = accepted.remove(&file.index);
-            receive_file(
-                stream,
-                stage,
-                file,
-                saved,
-                &mut buffer,
-                &mut small_files,
-                |count| {
-                    complete += count;
-                    progress(complete, total);
-                    Ok(())
-                },
-            )?;
+            let offset = saved.as_ref().map_or(0, |saved| saved.prefix.bytes);
+            let copied = copy.copying(file.index, offset, &mut progress);
+            receive_file(input, stage, file, saved, &mut small_files, copied)?;
         }
         Ok(())
     })();
@@ -583,11 +578,10 @@ fn hash_saved(
 }
 
 fn receive_file(
-    stream: &mut impl Read,
+    input: &mut payload::Receiver<impl ReadWrite>,
     stage: &Path,
     file: StagedFile<'_>,
     saved: Option<SavedPrefix>,
-    buffer: &mut [u8],
     small_files: &mut staging_batch::Batch,
     copied: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
@@ -610,22 +604,21 @@ fn receive_file(
         // A previously published empty file has no prefix to propose.
         let metadata = open_regular(&file.path)?.metadata()?;
         ensure!(metadata.len() == 0, "Previously published data changed");
-        return verify(stream, empty_hash());
+        return verify(input.wire, empty_hash());
     }
     if file.bytes <= staging_batch::MAX_SMALL_FILE && saved.is_none() {
         let mut part = tempfile::Builder::new()
             .prefix(".partial-")
             .tempfile_in(stage)?;
         let mut hasher = empty_hash();
-        copy_payload(
-            stream,
+        input.file(
             part.as_file_mut(),
             file.bytes,
-            buffer,
+            file.basis.as_ref().map(|b| (b, 0)),
             &mut hasher,
             copied,
         )?;
-        verify(stream, hasher)?;
+        verify(input.wire, hasher)?;
         return small_files.add(stage, file.index, file.path, part);
     }
 
@@ -641,15 +634,14 @@ fn receive_file(
     output.set_len(offset)?;
     output.seek(SeekFrom::Start(offset))?;
     if offset != file.bytes {
-        copy_payload(
-            stream,
+        input.file(
             &mut output,
             file.bytes - offset,
-            buffer,
+            file.basis.as_ref().map(|b| (b, offset)),
             &mut hasher,
             copied,
         )?;
-        verify(stream, hasher)?;
+        verify(input.wire, hasher)?;
     }
     output.sync_all()?;
     drop(output);
@@ -687,21 +679,20 @@ mod tests {
 
     #[test]
     fn changing_bytes_between_reads_are_never_sent() {
-        let mut reference = [0; 4];
-        let mut payload = [0; 4];
-        let mut copied = Vec::new();
+        let mut copied = Cursor::new(Vec::new());
         let mut input = ChangedOnRewind(Cursor::new(b"data".to_vec()));
-        let result = copy_and_hash_payload(
+        let result = payload::Sender::new(&mut copied, vec![0; 4], false, None).file(
+            &mut input,
             4,
-            &mut reference,
+            true,
+            None,
             &mut digest::Context::new(&digest::SHA256),
-            |reference| send_verified_chunk(&mut input, &mut copied, reference, &mut payload),
             |_| Ok(()),
         );
         assert!(
             result
                 .is_err_and(|error| { error.to_string().contains("Source changed between reads") })
         );
-        assert!(copied.is_empty());
+        assert!(copied.get_ref().is_empty());
     }
 }

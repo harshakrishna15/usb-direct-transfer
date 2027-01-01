@@ -1,56 +1,81 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="176" height="128" viewBox="0 0 176 128">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="640" height="144" viewBox="0 0 640 144">
+  <!-- Draw the plug and socket on separate halves. The app closes the gap on connection. -->
   <defs>
-    <linearGradient id="paper" x2=".35" y2="1">
-      <stop stop-color="#fff"/><stop offset="1" stop-color="#ecf1ff"/>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".15" stop-color="white"/>
+      <stop offset=".85" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="sky" x2=".1" y2="1">
-      <stop stop-color="#89b6ff"/><stop offset="1" stop-color="#f1e6ff"/>
+    <mask id="ends"><path d="M0 0h640v144H0z" fill="url(#fade)"/></mask>
+    <linearGradient id="metal" x2="0" y2="1">
+      <stop stop-color="#7a879a"/><stop offset=".08" stop-color="#c3cbd8"/>
+      <stop offset=".22" stop-color="#f9fdff"/><stop offset=".36" stop-color="#d7dce3"/>
+      <stop offset=".75" stop-color="#bbc2cc"/><stop offset=".93" stop-color="#7d8796"/>
+      <stop offset="1" stop-color="#a3adbb"/>
     </linearGradient>
-    <linearGradient id="hill" x2="1" y2=".2">
-      <stop stop-color="#547cdd"/><stop offset="1" stop-color="#809aff"/>
+    <linearGradient id="jacket" x2="0" y2="1">
+      <stop stop-color="#5079f8"/><stop offset=".04" stop-color="#7daaff"/>
+      <stop offset=".21" stop-color="#659aff"/><stop offset=".44" stop-color="#4078fe"/>
+      <stop offset=".79" stop-color="#2c5be6"/><stop offset=".95" stop-color="#2544b8"/>
+      <stop offset="1" stop-color="#416bf2"/>
     </linearGradient>
-    <linearGradient id="back" x2=".2" y2="1">
-      <stop stop-color="#729bff"/><stop offset=".68" stop-color="#3755d7"/>
+    <linearGradient id="relief" x2="0" y2="1">
+      <stop stop-color="#496ee1"/><stop offset=".19" stop-color="#7ba5ff"/>
+      <stop offset=".53" stop-color="#4679f9"/><stop offset="1" stop-color="#1e3da9"/>
     </linearGradient>
-    <linearGradient id="front" x2=".25" y2="1">
-      <stop stop-color="#92baff"/><stop offset=".12" stop-color="#77a5ff"/>
-      <stop offset=".67" stop-color="#4b79f7"/><stop offset="1" stop-color="#365cdb"/>
+    <linearGradient id="lip">
+      <stop stop-color="#193199" stop-opacity=".48"/><stop offset=".2" stop-color="#1d3daa" stop-opacity="0"/>
+      <stop offset=".78" stop-color="#1d3daa" stop-opacity="0"/><stop offset="1" stop-color="#112776" stop-opacity=".26"/>
     </linearGradient>
-    <linearGradient id="edge" x2=".15" y2="1">
-      <stop stop-color="#e2f1ff"/><stop offset=".12" stop-color="#9ec0ff"/>
-      <stop offset="1" stop-color="#2d4cbc"/>
-    </linearGradient>
-    <filter id="soft" x="-35%" y="-35%" width="170%" height="180%">
-      <feGaussianBlur stdDeviation="4"/>
+    <filter id="blur" x="-25%" y="-100%" width="150%" height="300%">
+      <feGaussianBlur stdDeviation="5"/>
     </filter>
-    <filter id="near" x="-35%" y="-35%" width="170%" height="180%">
-      <feGaussianBlur stdDeviation="1.6"/>
-    </filter>
-    <clipPath id="photo"><rect x="6" y="6" width="54" height="53" rx="4"/></clipPath>
-    <path id="sheet" d="M9 0H45L65 20V76Q65 85 56 85H9Q0 85 0 76V9Q0 0 9 0Z"/>
-    <path id="cover" d="M43 65Q42 58 50 58H126Q134 58 133 65L129 100Q128 108 120 108H56Q48 108 47 100Z"/>
+    <path id="loop" d="M-8 40C62 40 58 105 116 105C168 105 168 25 126 25"/>
+    <path id="wire" d="M126 25C80 25 91 70 173 70H215M425 70H462C524 70 509 30 558 30C602 30 590 94 652 94"/>
+    <clipPath id="crossing"><path d="M140 55H164V87H140Z"/></clipPath>
+    <g id="end">
+      <rect x="195" y="62" width="31" height="16" rx="3" fill="url(#relief)"/>
+      <rect x="195" y="62" width="31" height="16" rx="3" fill="url(#lip)"/>
+      <path d="M201 63V77M205 63V77M209 63V77" stroke="#1836a2" stroke-width="1.4" opacity=".32"/>
+      <path d="M222 51H277Q280 51 280 54V86Q280 89 277 89H222Q214 89 214 81V59Q214 51 222 51Z" fill="url(#jacket)"/>
+      <path d="M221 52Q215 52 215 59V81Q215 86 219 87" fill="none" stroke="#bad5ff" stroke-opacity=".4" stroke-width="1.5"/>
+      <path d="M277 53V87" stroke="#163eb5" stroke-opacity=".4"/>
+      <path d="M278 53V87" stroke="#adcfff" stroke-opacity=".46"/>
+    </g>
   </defs>
-  <ellipse cx="88" cy="110" rx="44" ry="4" fill="#274693" opacity=".18" filter="url(#soft)"/>
-  <path d="M46 95V48Q46 40 54 40H74Q78 40 82 44L87 49H122Q130 49 130 57V95Z" fill="url(#back)"/>
-  <g transform="translate(81,12) rotate(12 32 43)">
-    <use xlink:href="#sheet" fill="#263879" transform="translate(0 4)" opacity=".2" filter="url(#soft)"/>
-    <use xlink:href="#sheet" fill="url(#paper)" stroke="#d5dff4"/>
-    <path d="M45 0V12Q45 20 53 20H65Z" fill="#c6d4ef"/>
-    <path d="M12 17H30" stroke="#997bea" stroke-width="5" stroke-linecap="round"/>
-    <path d="M12 30H52M12 39H52M12 48H38" stroke="#ccd4ea" stroke-width="3.5" stroke-linecap="round"/>
-  </g>
-  <g transform="translate(30,16) rotate(-13 33 37)">
-    <rect width="66" height="75" rx="8" y="4" fill="#263879" filter="url(#soft)" opacity=".2"/>
-    <rect width="66" height="75" rx="8" fill="url(#paper)" stroke="#d5dff4"/>
-    <g clip-path="url(#photo)">
-      <rect x="6" y="6" width="54" height="53" fill="url(#sky)"/>
-      <circle cx="22" cy="21" r="6" fill="#fff0b5"/>
-      <path d="M3 52L38 24Q42 21 46 24L63 38V62H3Z" fill="#fff" opacity=".82"/>
-      <path d="M3 54L36 31Q42 27 48 30L64 41V63H3Z" fill="#7d9ef0"/>
-      <path d="M3 42L16 34Q20 31 27 34L64 52V62H3Z" fill="url(#hill)"/>
+  <g mask="url(#ends)">
+    <g fill="none">
+      <g transform="translate(0 6)" stroke="#0a287c" stroke-width="11" opacity=".16" filter="url(#blur)">
+        <use xlink:href="#loop"/><use xlink:href="#wire"/>
+      </g>
+      <use xlink:href="#loop" stroke="#2446c1" stroke-width="10"/>
+      <use xlink:href="#loop" y="-1" stroke="#4076fb" stroke-width="8.2"/>
+      <use xlink:href="#loop" y="-2.8" stroke="#85b0ff" stroke-width="2.8" opacity=".82"/>
+      <use xlink:href="#wire" y="4" stroke="#081754" stroke-width="10" opacity=".66"
+           clip-path="url(#crossing)" filter="url(#blur)"/>
+      <use xlink:href="#wire" stroke="#2446c1" stroke-width="10"/>
+      <use xlink:href="#wire" y="-1" stroke="#4076fb" stroke-width="8.2"/>
+      <use xlink:href="#wire" y="-2.8" stroke="#85b0ff" stroke-width="2.8" opacity=".82"/>
+    </g>
+    <g fill="#142e78" opacity=".19" filter="url(#blur)">
+      <rect x="214" y="83" width="65" height="12" rx="6"/>
+      <rect x="361" y="83" width="65" height="12" rx="6"/>
+    </g>
+    <rect x="275" y="57" width="30" height="26" rx="2" fill="url(#metal)" stroke="#8993ab" stroke-width=".75"/>
+    <path d="M302 58V82" stroke="#fff" stroke-opacity=".65"/>
+    <path d="M282 57V83" stroke="#243454" stroke-opacity=".3" stroke-width="4"/>
+    <use xlink:href="#end"/>
+    <use xlink:href="#end" transform="translate(640 0) scale(-1 1)"/>
+    <path d="M360 56V84" stroke="#182a7b" stroke-width="2.5" stroke-linecap="round"/>
+    <g fill="#fff" opacity=".94">
+      <path d="M236 70H256M239 70Q242 70 244 66T249 62H251M244 70Q247 70 249 74T254 78H255"
+            stroke="#fff" stroke-width="2" fill="none"/>
+      <circle cx="235" cy="70" r="3"/><circle cx="251" cy="62" r="2.3"/>
+      <path d="M255 67L261 70L255 73ZM253 76h4v4h-4z"/>
+      <path d="M378 66H399L394 61M399 74H378L383 79" fill="none" stroke="white"
+            stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
   </g>
-  <use xlink:href="#cover" transform="translate(0 -2)" fill="#1e46a4" opacity=".23" filter="url(#near)"/>
-  <use xlink:href="#cover" fill="url(#front)" stroke="url(#edge)" stroke-width="1.2"/>
-  <path d="M88 94V73M78.5 82L88 72.5L97.5 82" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

@@ -8,8 +8,10 @@ use std::thread;
 use tempfile::NamedTempFile;
 
 pub(super) const MAX_SMALL_FILE: u64 = 64 * 1024;
-const GROUP_SIZE: usize = 16;
-const SYNC_WORKERS: usize = 4;
+// Amortize directory syncs while bounding open handles. Let the filesystem
+// combine concurrent syncs, but keep the old fan-out for short final groups.
+const GROUP_SIZE: usize = 64;
+const MAX_SYNC_WORKERS: usize = 16;
 
 struct VerifiedFile {
     file: File,
@@ -49,7 +51,8 @@ impl Batch {
         } else {
             thread::scope(|scope| -> Result<()> {
                 let mut jobs = Vec::new();
-                for group in files.chunks(files.len().div_ceil(SYNC_WORKERS)) {
+                let workers = files.len().div_ceil(4).clamp(4, MAX_SYNC_WORKERS);
+                for group in files.chunks(files.len().div_ceil(workers)) {
                     jobs.push(thread::Builder::new().spawn_scoped(
                         scope,
                         move || -> io::Result<()> {

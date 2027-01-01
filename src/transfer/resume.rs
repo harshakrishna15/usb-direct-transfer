@@ -1,5 +1,5 @@
 use super::{
-    CHUNK, Modified, copy_hashed, display_path, hex_digest, is_digest, is_regular,
+    CHUNK, FileIdentity, Modified, copy_hashed, display_path, hex_digest, is_digest, is_regular,
     metadata_if_present, no_follow, open_regular,
 };
 use anyhow::{Result, ensure};
@@ -100,6 +100,7 @@ impl Checkpoints {
             hasher,
             length: original.len(),
             modified: Modified::from(&original),
+            identity: FileIdentity::from(&original),
         };
         prefix.require_unchanged(&file.metadata()?)?;
         Ok((verified > 0).then_some(prefix))
@@ -111,12 +112,15 @@ pub(super) struct VerifiedPrefix {
     pub hasher: digest::Context,
     length: u64,
     modified: Modified,
+    identity: FileIdentity,
 }
 
 impl VerifiedPrefix {
     pub(super) fn require_unchanged(&self, metadata: &Metadata) -> Result<()> {
         ensure!(
-            metadata.len() == self.length && Modified::from(metadata) == self.modified,
+            metadata.len() == self.length
+                && Modified::from(metadata) == self.modified
+                && FileIdentity::from(metadata) == self.identity,
             "Partial file changed after verification. Retry the transfer."
         );
         Ok(())
@@ -150,10 +154,16 @@ pub(super) fn open(path: &Path) -> Result<File> {
     }
     no_follow(&mut options);
     let file = options.open(path)?;
+    let metadata = file.metadata()?;
     ensure!(
-        is_regular(&file.metadata()?),
+        is_regular(&metadata),
         "Expected a regular file at {}",
         display_path(path)
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(metadata.nlink() == 1, "Partial file has another link");
+    }
     Ok(file)
 }

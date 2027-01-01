@@ -18,7 +18,7 @@ use usb::Mac;
 #[derive(Parser)]
 #[command(about = "Run a temporary Apple USB networking adapter on Linux")]
 struct Args {
-    /// Inspect USB descriptors without claiming the device or creating a link.
+    /// Inspect the USB port and descriptors without claiming the device or creating a link.
     #[arg(long)]
     check: bool,
     /// Stop after this many seconds. Otherwise stop on Ctrl+C or unplug.
@@ -84,7 +84,7 @@ fn adapter(mac: &Mac, address: &str) -> Result<(File, String)> {
         .collect();
     let alias = format!(
         "usb-direct-transfer:{}:{}:{}",
-        mac.port, mac.number, mac.control
+        mac.port, mac.safety.number, mac.control
     );
     let status = Command::new("/usr/sbin/ip")
         .env_clear()
@@ -108,8 +108,138 @@ fn drop_privileges() -> io::Result<()> {
     }
 }
 
-fn transmit(
+fn encode_block(
     mut tap: &File,
+    format: &Format,
+    buf: &mut [u8],
+    sequence: u16,
+    packet: usize,
+    traffic: Traffic,
+) -> io::Result<usize> {
+    format.encode(buf, sequence, packet, |frame| match tap.read(frame) {
+        Ok(n) if ntb::permitted(&frame[..n], ntb::Direction::ToMac, traffic) => Ok(n),
+        Ok(_) => Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+        Err(e) => Err(e),
+    })
+}
+
+fn deliver_block(
+    mut tap: &File,
+    block: &[u8],
+    stopping: &AtomicBool,
+    traffic: Traffic,
+    delivered: &mut u64,
+) -> Result<()> {
+    ntb::decode(block, |frame| {
+        if !stopping.load(Relaxed) && ntb::permitted(frame, ntb::Direction::FromMac, traffic) {
+            match tap.write(frame) {
+                Ok(written) => {
+                    ensure!(written == frame.len(), "Short TAP write");
+                    *delivered += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn queued_forward(
+    queue: &mut usb::Queue,
+    tap: &File,
+    format: &Format,
+    packet: usize,
+    traffic: Traffic,
+    seconds: Option<u64>,
+) -> Result<(u64, u64, u64)> {
+    let mut sent = 0;
+    let mut received = 0;
+    let mut delivered = 0;
+    let mut sequence = 0u16;
+    let start = Instant::now();
+    let mut last = start;
+    let watch = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let owner = if traffic == Traffic::Desktop {
+        libc::STDIN_FILENO
+    } else {
+        -1
+    };
+    let mut fds = [
+        // usbfs signals completed URBs with POLLOUT, including bulk IN.
+        watch(queue.fd(), libc::POLLOUT),
+        watch(tap.as_raw_fd(), libc::POLLIN),
+        watch(owner, libc::POLLIN),
+    ];
+    while !STOP.load(Relaxed) && seconds.is_none_or(|s| start.elapsed().as_secs() < s) {
+        // Leave outgoing frames on TAP while all transmit slots are busy.
+        fds[1].events = if queue.can_send() { libc::POLLIN } else { 0 };
+        // SAFETY: poll borrows the initialized array only until it returns.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 200) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        check_call(n)?;
+        if STOP.load(Relaxed) || fds[2].revents != 0 {
+            break;
+        }
+        if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            return Err(queue.disconnected().into());
+        }
+        ensure!(fds[0].revents & libc::POLLNVAL == 0, "USB handle closed");
+        ensure!(fds[1].revents & !libc::POLLIN == 0, "TAP adapter closed");
+        if fds[0].revents & libc::POLLOUT != 0 {
+            // Large SuperSpeed requests can deliver several MiB before the
+            // completion limit. Recheck TAP for TCP ACKs after 128 KiB,
+            // always finishing the current block. Preserve the USB 2 limit.
+            let before = received;
+            for _ in 0..2 * queue.depth() {
+                if STOP.load(Relaxed)
+                    || (format.rx_size > ntb::USB2_BLOCK && received - before >= 128 * 1024)
+                    || !queue.complete(&mut sent, |block| {
+                        received += block.len() as u64;
+                        deliver_block(tap, block, &STOP, traffic, &mut delivered)
+                    })?
+                {
+                    break;
+                }
+            }
+        }
+        queue.maintain(received, sent)?;
+        if fds[1].revents & libc::POLLIN != 0 {
+            queue
+                .send(|buf| {
+                    if STOP.load(Relaxed) {
+                        return Ok(0);
+                    }
+                    let n = encode_block(tap, format, buf, sequence, packet, traffic)?;
+                    if n > 0 {
+                        sequence = sequence.wrapping_add(1);
+                    }
+                    Ok(n)
+                })
+                .context("USB transmit")?;
+        }
+        if last.elapsed() >= Duration::from_secs(10) {
+            writeln!(
+                io::stdout(),
+                "USB bytes sent {sent}, received {received}, delivered {delivered} local frames, queue depth {}",
+                queue.depth()
+            )?;
+            last = Instant::now();
+        }
+    }
+    Ok((sent, received, delivered))
+}
+
+// Compatibility path for kernels that reject the very first asynchronous request.
+fn transmit(
+    tap: &File,
     mut write_usb: impl FnMut(&mut [u8]) -> io::Result<usize>,
     format: &Format,
     packet: usize,
@@ -135,12 +265,7 @@ fn transmit(
             break;
         }
         ensure!(poll.revents & libc::POLLIN != 0, "TAP adapter closed");
-        let size = format.encode(&mut buf, sequence, packet, |frame| match tap.read(frame) {
-            Ok(n) if ntb::permitted(&frame[..n], ntb::Direction::ToMac, traffic) => Ok(n),
-            Ok(_) => Ok(0),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
-            Err(e) => Err(e),
-        })?;
+        let size = encode_block(tap, format, &mut buf, sequence, packet, traffic)?;
         if size == 0 || stopping.load(Relaxed) {
             continue;
         }
@@ -154,7 +279,7 @@ fn transmit(
 }
 
 fn receive(
-    mut tap: &File,
+    tap: &File,
     mut read_usb: impl FnMut(&mut [u8]) -> io::Result<usize>,
     format: &Format,
     sent: &AtomicU64,
@@ -186,21 +311,7 @@ fn receive(
         if n > 0 {
             received += n as u64;
             let block = buf.get(..n).context("Invalid USB receive count")?;
-            ntb::decode(block, |frame| {
-                if !stopping.load(Relaxed)
-                    && ntb::permitted(frame, ntb::Direction::FromMac, traffic)
-                {
-                    match tap.write(frame) {
-                        Ok(written) => {
-                            ensure!(written == frame.len(), "Short TAP write");
-                            delivered += 1;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Ok(())
-            })?;
+            deliver_block(tap, block, stopping, traffic, &mut delivered)?;
         }
         if last.elapsed() >= Duration::from_secs(10) {
             writeln!(
@@ -224,18 +335,18 @@ impl Drop for StopOnExit<'_> {
     }
 }
 
+fn until_removed<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(usb::removed) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 fn forward(
     stopping: &AtomicBool,
     transmit: impl FnOnce() -> Result<()> + Send,
     receive: impl FnOnce() -> Result<(u64, u64)>,
 ) -> Result<Option<(u64, u64)>> {
-    fn until_removed<T>(result: Result<T>) -> Result<Option<T>> {
-        match result {
-            Err(e) if e.downcast_ref::<io::Error>().is_some_and(usb::removed) => Ok(None),
-            other => other.map(Some),
-        }
-    }
-
     thread::scope(|scope| {
         let sender = thread::Builder::new()
             .name("usb-tx".into())
@@ -255,12 +366,45 @@ fn forward(
     })
 }
 
+// One watchdog covers queued and synchronous forwarding, including an idle
+// link. Leave cleanup to the normal USB and TAP owners on every exit path.
+fn monitored<T>(
+    stopping: &AtomicBool,
+    check: impl Fn() -> Result<()> + Send,
+    work: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    thread::scope(|scope| {
+        let (done, signal) = std::sync::mpsc::channel::<()>();
+        let watcher = thread::Builder::new()
+            .name("usb-port".into())
+            .spawn_scoped(scope, move || {
+                let _stop = StopOnExit(stopping);
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    signal.recv_timeout(Duration::from_millis(250))
+                {
+                    check()?;
+                }
+                // A power fault can also cause a normal USB removal notification.
+                // Sample the physical port one last time before reporting unplug.
+                check()
+            })?;
+        let result = work();
+        drop(done);
+        let status = watcher
+            .join()
+            .map_err(|_| anyhow::anyhow!("USB port monitor failed"))?;
+        let connected = until_removed(status)?;
+        Ok(connected.and(result?))
+    })
+}
+
 pub fn run() -> Result<()> {
     let args = Args::parse();
+    writeln!(io::stdout(), "{}", crate::wire::CABLE_GUIDANCE)?;
     let mac = Mac::detect(if args.second { 2 } else { 0 })?;
     let traffic = if let Some(expected) = args.desktop {
         ensure!(
-            expected == format!("{}:{}", mac.port, mac.number),
+            expected == format!("{}:{}", mac.port, mac.safety.number),
             "The connected Mac changed. Reconnect the cable."
         );
         Traffic::Desktop
@@ -276,6 +420,7 @@ pub fn run() -> Result<()> {
         mac.control,
         mac.control + 1
     )?;
+    writeln!(io::stdout(), "{}", mac.safety.description())?;
     if args.check {
         return Ok(());
     }
@@ -312,50 +457,76 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     let format = usb.configure(&mac)?;
-    writeln!(
-        io::stdout(),
-        "{name} active. USB NCM RX {} TX {} bytes. Stop with Ctrl+C or unplug the cable.",
-        format.rx_size,
-        format.tx_size
-    )?;
-    let sent = AtomicU64::new(0);
-    let outcome = forward(
+    let mut queue = usb::Queue::new(usb, &format, mac.link());
+    let outcome = monitored(
         &STOP,
+        || mac.safety.check(),
         || {
-            transmit(
-                &tap,
-                |data| usb.bulk(false, data),
-                &format,
-                mac.packet,
-                &sent,
-                &STOP,
-                traffic,
-            )
-        },
-        || {
-            receive(
-                &tap,
-                |data| usb.bulk(true, data),
-                &format,
-                &sent,
-                args.seconds,
-                &STOP,
-                traffic,
-            )
+            let Some(fallback) =
+                until_removed(queue.start().context("Starting USB receive queue"))?
+            else {
+                return Ok(None);
+            };
+            let depth = if fallback.is_some() { 1 } else { usb::DEPTH };
+            writeln!(
+                io::stdout(),
+                "{name} active. USB NCM RX {} TX {} bytes, queue depth {depth}. Stop with Ctrl+C or unplug the cable.",
+                format.rx_size,
+                format.tx_size
+            )?;
+            if let Some(usb) = fallback {
+                let sent = AtomicU64::new(0);
+                forward(
+                    &STOP,
+                    || {
+                        transmit(
+                            &tap,
+                            |data| usb.bulk(false, data),
+                            &format,
+                            mac.packet,
+                            &sent,
+                            &STOP,
+                            traffic,
+                        )
+                    },
+                    || {
+                        receive(
+                            &tap,
+                            |data| usb.bulk(true, data),
+                            &format,
+                            &sent,
+                            args.seconds,
+                            &STOP,
+                            traffic,
+                        )
+                    },
+                )
+                .map(|stats| {
+                    stats.map(|(received, delivered)| (sent.load(Relaxed), received, delivered))
+                })
+            } else {
+                until_removed(queued_forward(
+                    &mut queue,
+                    &tap,
+                    &format,
+                    mac.packet,
+                    traffic,
+                    args.seconds,
+                ))
+            }
         },
     );
     // Drop the nonpersistent TAP and the claimed USB interfaces before reporting.
     drop(tap);
-    drop(usb);
+    drop(queue);
     match outcome? {
         None => writeln!(
             io::stdout(),
             "Mac disconnected. USB link closed. Reconnect and start a new transfer."
         ),
-        Some((received, delivered)) => writeln!(
+        Some((sent, received, delivered)) => writeln!(
             io::stdout(),
-            "USB link closed. {} bytes sent, {received} received, {delivered} local frames delivered",
-            sent.load(Relaxed)
+            "USB link closed. {sent} bytes sent, {received} received, {delivered} local frames delivered"
         ),
     }?;
     Ok(())
@@ -365,6 +536,30 @@ pub fn run() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+    #[test]
+    fn port_fault_stops_forwarding_and_is_not_lost_on_unplug() {
+        for unplug in [false, true] {
+            let stop = AtomicBool::new(false);
+            let outcome = monitored(
+                &stop,
+                || anyhow::bail!("USB overcurrent"),
+                || {
+                    if unplug {
+                        return Ok(None);
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !stop.load(Relaxed) {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(Some(()))
+                },
+            );
+            assert!(stop.load(Relaxed));
+            assert_eq!(outcome.unwrap_err().to_string(), "USB overcurrent");
+        }
+    }
 
     #[test]
     fn closing_the_app_control_pipe_stops_the_helper() {

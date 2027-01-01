@@ -28,7 +28,7 @@ pub struct ConnectionCheck {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConnectionReport {
     pub summary: String,
     pub checks: Vec<ConnectionCheck>,
@@ -36,6 +36,8 @@ pub struct ConnectionReport {
     pub interfaces: Vec<Interface>,
     /// One supported Mac is visible over USB, even if its adapter is not up yet.
     pub detected_usb: Option<Transport>,
+    /// A USB-specific fault. Other transports have independent checks.
+    pub usb_block: Option<String>,
     usb_attachment: Option<String>,
     pub details: Vec<String>,
     pub activity: Vec<String>,
@@ -58,6 +60,9 @@ impl ConnectionReport {
         {
             return Some(format!("thunderbolt/{}", link.name));
         }
+        if self.usb_block.is_some() {
+            return None;
+        }
         self.usb_attachment
             .clone()
             .or_else(|| self.preferred().map(|link| format!("usb/{}", link.name)))
@@ -76,6 +81,7 @@ impl ConnectionReport {
                 check.detail
             ));
         }
+        lines.push(crate::CABLE_GUIDANCE.into());
         lines.push("\nNext steps:".into());
         lines.extend(self.next_steps.iter().map(|step| format!("- {step}")));
         if !self.activity.is_empty() {
@@ -172,18 +178,7 @@ fn check(name: &'static str, state: CheckState, detail: impl Into<String>) -> Co
 }
 
 fn network_report(result: anyhow::Result<(Vec<Interface>, Vec<String>)>) -> ConnectionReport {
-    let mut report = ConnectionReport {
-        summary: String::new(),
-        checks: Vec::new(),
-        next_steps: Vec::new(),
-        interfaces: Vec::new(),
-        detected_usb: None,
-        usb_attachment: None,
-        details: Vec::new(),
-        activity: Vec::new(),
-        observations: BTreeMap::new(),
-        inspected: BTreeSet::new(),
-    };
+    let mut report = ConnectionReport::default();
     match result {
         Ok((interfaces, notes)) => {
             report.inspected.insert("net");
@@ -199,6 +194,9 @@ fn network_report(result: anyhow::Result<(Vec<Interface>, Vec<String>)>) -> Conn
             let has_adapter = !interfaces.is_empty();
             let up = interfaces.iter().any(|interface| interface.up);
             let ready = interfaces.iter().any(|interface| interface.ready);
+            let addressed = interfaces
+                .iter()
+                .any(|interface| interface.up && !interface.address.is_empty());
             report.checks.push(check(
                 "Network adapter",
                 if has_adapter {
@@ -231,14 +229,14 @@ fn network_report(result: anyhow::Result<(Vec<Interface>, Vec<String>)>) -> Conn
             ));
             report.checks.push(check(
                 "IP address",
-                if ready {
+                if addressed {
                     CheckState::Ready
                 } else if up {
                     CheckState::Blocked
                 } else {
                     CheckState::Waiting
                 },
-                if ready {
+                if addressed {
                     "A connected adapter has a usable IP address."
                 } else if up {
                     "The cable link is up but has no usable IP address."
@@ -308,6 +306,7 @@ mod linux {
         number: String,
         controller: String,
         drivers: Vec<String>,
+        port_check: Option<ConnectionCheck>,
     }
 
     impl UsbDevice {
@@ -436,7 +435,7 @@ mod linux {
                     })
                 })
                 .unwrap_or_else(|| "unknown".into());
-            devices.push(UsbDevice {
+            let mut device = UsbDevice {
                 port: entry.file_name().to_string_lossy().into_owned(),
                 vendor,
                 product,
@@ -445,7 +444,21 @@ mod linux {
                 number: read(path.join("devnum")),
                 controller,
                 drivers,
-            });
+                port_check: None,
+            };
+            if device.is_mac() {
+                let (state, detail) = match crate::network::safety::UsbPort::inspect(&path) {
+                    Ok(port) if port.monitored() => (CheckState::Ready, port.description()),
+                    Ok(port) => (CheckState::Unknown, port.description()),
+                    Err(error) => (CheckState::Blocked, format!("{error:#}")),
+                };
+                device.port_check = Some(check(
+                    "USB port",
+                    state,
+                    format!("{} · {detail}", device.port),
+                ));
+            }
+            devices.push(device);
         }
         devices.sort_by(|a, b| a.port.cmp(&b.port));
         Ok(devices)
@@ -689,6 +702,17 @@ mod linux {
         for device in devices.iter().filter(|device| device.vendor == "05ac") {
             report.details.push(device.description());
         }
+        for port in macs.iter().filter_map(|device| device.port_check.as_ref()) {
+            if port.state == CheckState::Blocked {
+                report.usb_block = Some(port.detail.clone());
+            }
+            report.checks.insert(1, port.clone());
+        }
+        if report.usb_block.is_some() && report.preferred().is_none() {
+            report.summary = "USB connection blocked.".into();
+            report.next_steps = vec!["Check both ports and the cable before trying again. Stop using the cable if it is damaged, wet or unusually hot.".into()];
+            return report;
+        }
         let missing: Vec<_> = aliases
             .as_ref()
             .map(|aliases| {
@@ -858,6 +882,7 @@ mod linux {
                 number: "18".into(),
                 controller: "0000:80:14.0".into(),
                 drivers: vec![],
+                port_check: None,
             }
         }
 
@@ -899,6 +924,21 @@ mod linux {
             assert_eq!(report.detected_usb, Some(Transport::Usb2));
             assert_eq!(report.attachment().as_deref(), Some("usb/3-7:18"));
             assert!(report.summary.contains("Open the app"));
+        }
+
+        #[test]
+        fn diagnostics_identify_negotiated_usb3_rates_even_before_setup() {
+            for (speed, label) in [
+                ("5000", "USB 3 (5 Gbps)"),
+                ("10000", "USB 3 (10 Gbps)"),
+                ("20000", "USB 3 (20 Gbps)"),
+                ("unknown", "USB"),
+            ] {
+                let mut mac = usb("1902");
+                mac.speed = speed.into();
+                let report = diagnose(Ok(vec![mac]), &[], &Ok(String::new()), Ok((vec![], vec![])));
+                assert_eq!(report.detected_usb.unwrap().label(), label);
+            }
         }
 
         #[test]
@@ -981,6 +1021,42 @@ mod linux {
         }
 
         #[test]
+        fn port_fault_suppresses_automatic_pairing_and_setup_advice() {
+            let fixture = tempfile::tempdir().unwrap();
+            let device = fixture.path().join("3-7");
+            fs::create_dir_all(device.join("port")).unwrap();
+            for (name, value) in [
+                ("idVendor", "05ac"),
+                ("idProduct", "1902"),
+                ("devnum", "6"),
+                ("authorized", "1"),
+            ] {
+                fs::write(device.join(name), value).unwrap();
+            }
+            let report = || {
+                diagnose(
+                    Ok(usb_devices(fixture.path()).unwrap()),
+                    &[],
+                    &Ok(String::new()),
+                    Ok((vec![], vec![])),
+                )
+            };
+            let unknown = report();
+            assert!(
+                unknown.checks.iter().any(|check| {
+                    check.name == "USB port" && check.state == CheckState::Unknown
+                })
+            );
+            assert_eq!(unknown.attachment().as_deref(), Some("usb/3-7:6"));
+            fs::write(device.join("port/over_current_count"), "1").unwrap();
+            let blocked = report();
+            assert!(blocked.attachment().is_none());
+            assert!(blocked.usb_block.as_ref().unwrap().contains("overcurrent"));
+            assert!(!blocked.text().contains("approve the usb-ncm request"));
+            assert!(blocked.text().contains("cannot verify wiring"));
+        }
+
+        #[test]
         fn sysfs_scan_reads_mac_binding_and_the_actual_parent_controller() {
             use std::os::unix::fs::symlink;
             let fixture = tempfile::tempdir().unwrap();
@@ -992,6 +1068,7 @@ mod linux {
                 ("product", "MacBook Pro"),
                 ("speed", "480"),
                 ("devnum", "7"),
+                ("authorized", "1"),
             ] {
                 fs::write(device.join(key), value).unwrap();
             }

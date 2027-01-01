@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use indexmap::IndexMap;
 use usb_direct_transfer::{
-    Command, ConnectionMonitor, ConnectionReport, Event, LinkStatus, Options, PairingStore,
-    Pending, PreparationProgress, Session, Summary, Transport, discard, pending, probe_peer,
-    start_desktop,
+    Command, ConnectionMonitor, ConnectionReport, Event, FileProgress, ItemSize, LinkStatus,
+    Options, PairingStore, Pending, PreparationProgress, Session, Summary, TransferItem, Transport,
+    discard, pending, probe_peer, start_desktop,
 };
 
 #[path = "usb-transfer-gui/appearance.rs"]
@@ -25,6 +25,10 @@ mod appearance;
 mod picker;
 #[path = "usb-transfer-gui/progress.rs"]
 mod progress;
+#[path = "usb-transfer-gui/queue.rs"]
+mod queue;
+#[path = "usb-transfer-gui/speed.rs"]
+mod speed;
 #[cfg(test)]
 #[path = "usb-transfer-gui/ui_tests.rs"]
 mod ui_tests;
@@ -32,6 +36,7 @@ mod ui_tests;
 mod view;
 
 use picker::{NativePicker, Pick, Selection, SourceKind};
+use queue::{Batch, SendQueue};
 
 const TITLE: &str = "USB Direct Transfer";
 const APP_ID: &str = "usb-direct-transfer";
@@ -43,6 +48,9 @@ const OTHER_COMPUTER: &str = if cfg!(target_os = "linux") {
     "the other computer"
 };
 const DESTINATION_KEY: &str = "destination";
+const COMPACT_LAYOUT_KEY: &str = "compact_layout";
+const DEFAULT_SIZE: egui::Vec2 = egui::vec2(680., 204.);
+const MIN_SIZE: egui::Vec2 = egui::vec2(440., 196.);
 const RATE_STALE_AFTER: Duration = Duration::from_secs(3);
 
 fn main() -> eframe::Result {
@@ -51,8 +59,8 @@ fn main() -> eframe::Result {
             .with_app_id(APP_ID)
             .with_icon(appearance::app_icon())
             .with_decorations(true)
-            .with_inner_size([600.0, 460.0])
-            .with_min_inner_size([440.0, 420.0])
+            .with_inner_size(DEFAULT_SIZE)
+            .with_min_inner_size(MIN_SIZE)
             .with_drag_and_drop(true),
         #[cfg(target_os = "linux")]
         event_loop_builder: gnome_window_manager(),
@@ -154,55 +162,63 @@ impl Drop for LiveConnection {
     }
 }
 
-struct Incoming {
-    names: Vec<String>,
+struct TransferInfo {
+    // A receipt can outlive the connection it came from.
+    peer_name: String,
+    items: Vec<TransferItem>,
     bytes: u64,
+    // This label is for display only. Opening a folder always uses the local
+    // path recorded on the receipt.
+    destination: Option<String>,
+    metrics: Option<speed::Finished>,
 }
 
-/// An optional preview of each top-level selection. A slow drive must never
-/// block the window, and no folder contents are scanned until Send.
+/// Each selection owns its preview. Dropping it also cancels a folder scan.
 struct QueuedItem {
     kind: SourceKind,
-    preview: Arc<OnceLock<Preview>>,
+    preview: Arc<OnceLock<Option<ItemSize>>>,
     show_parent: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Preview {
-    File(u64),
-    Folder,
-}
-
-impl Preview {
-    fn read(path: &Path) -> Option<Self> {
-        let metadata = path.symlink_metadata().ok()?;
-        if metadata.is_dir() {
-            Some(Self::Folder)
-        } else if metadata.is_file() {
-            Some(Self::File(metadata.len()))
-        } else {
-            None
-        }
-    }
 }
 
 struct Progress {
     receiving: bool,
-    started: Instant,
+    file: Option<FileProgress>,
     sampled_at: Instant,
-    initial: u64,
+    history: speed::History,
+    details_open: bool,
     done: u64,
     total: u64,
 }
 
 impl Progress {
+    fn new(
+        receiving: bool,
+        file: Option<FileProgress>,
+        at: Instant,
+        done: u64,
+        total: u64,
+    ) -> Self {
+        Self {
+            receiving,
+            file,
+            sampled_at: at,
+            history: speed::History::new(at, done),
+            details_open: false,
+            done,
+            total,
+        }
+    }
+
+    fn sample(&mut self, at: Instant, done: u64, total: u64, file: Option<FileProgress>) {
+        self.history.record(at, done);
+        self.file = file;
+        self.sampled_at = at;
+        self.done = done;
+        self.total = total;
+    }
+
     fn rate(&self, now: Instant) -> Option<f64> {
-        let elapsed = self.sampled_at.duration_since(self.started).as_secs_f64();
-        let transferred = self.done.saturating_sub(self.initial);
-        (elapsed >= 0.3
-            && transferred > 0
-            && now.duration_since(self.sampled_at) < RATE_STALE_AFTER)
-            .then(|| transferred as f64 / elapsed)
+        self.history.current(now)
     }
 }
 
@@ -210,6 +226,7 @@ enum TransferResult {
     Completed {
         saved_to: Option<PathBuf>,
         summary: Summary,
+        batches: Vec<TransferInfo>,
     },
     Canceled,
 }
@@ -249,7 +266,6 @@ impl Reconnect {
 }
 
 struct Desktop {
-    artwork: egui::TextureHandle,
     session: Option<Session>,
     pairing: Pairing,
     store: Option<PairingStore>,
@@ -263,16 +279,22 @@ struct Desktop {
     peer_text: String,
     session_detail: Option<String>,
     active_transport: Option<Transport>,
+    peer_name: Option<String>,
     error: Option<String>,
     destination: Option<PathBuf>,
-    queued: IndexMap<PathBuf, QueuedItem>,
-    offered: IndexMap<PathBuf, QueuedItem>,
-    incoming: Option<Incoming>,
+    // Picker and drop results stay separate from the batches approved to send.
+    queued: Batch,
+    queue: SendQueue,
+    offered: Batch,
+    incoming: Option<TransferInfo>,
+    active_batch: Option<TransferInfo>,
     awaiting_approval: bool,
     receiving: bool,
     preparation: Option<PreparationProgress>,
     download_preparation: Option<PreparationProgress>,
     progress: Option<Progress>,
+    // Restore the window after the expanded transfer finishes or is closed.
+    collapsed_height: Option<f32>,
     result: Option<TransferResult>,
     saved: Vec<Pending>,
     confirm_discard: Option<String>,
@@ -306,6 +328,14 @@ impl Desktop {
                     .filter(|p| p.is_dir())
             });
         let ctx = &context.egui_ctx;
+        // eframe restores the previous window before creating the app. Migrate
+        // the old tall layout once, then respect subsequent manual resizes.
+        if let Some(storage) = context.storage
+            && storage.get_string(COMPACT_LAYOUT_KEY).is_none()
+            && storage.get_string(DESTINATION_KEY).is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(DEFAULT_SIZE));
+        }
         Self::init(ctx, store, destination, LiveConnection::new(ctx))
     }
 
@@ -324,8 +354,8 @@ impl Desktop {
             ),
             None => (false, None),
         };
+        appearance::configure(ctx);
         let mut app = Self {
-            artwork: appearance::configure(ctx),
             session: None,
             pairing: Pairing::Idle,
             store,
@@ -339,16 +369,20 @@ impl Desktop {
             peer_text: String::new(),
             session_detail: None,
             active_transport: None,
+            peer_name: None,
             error: None,
             destination,
             queued: IndexMap::new(),
+            queue: SendQueue::default(),
             offered: IndexMap::new(),
             incoming: None,
+            active_batch: None,
             awaiting_approval: false,
             receiving: false,
             preparation: None,
             download_preparation: None,
             progress: None,
+            collapsed_height: None,
             result: None,
             saved: Vec::new(),
             confirm_discard: None,
@@ -374,6 +408,10 @@ impl Desktop {
             interface: nonempty(&self.interface_text),
             peer: nonempty(&self.peer_text),
         }
+    }
+
+    fn peer_label(&self) -> &str {
+        self.peer_name.as_deref().unwrap_or(OTHER_COMPUTER)
     }
 
     fn background(&self, ctx: &egui::Context, job: impl FnOnce() -> Background + Send + 'static) {
@@ -493,7 +531,12 @@ impl Desktop {
     }
 
     fn open_picker(&mut self, frame: &eframe::Frame, kind: Pick) {
-        self.picker.open(frame, kind, self.destination.as_deref());
+        self.picker.open(
+            frame,
+            kind,
+            self.destination.as_deref(),
+            self.peer_name.as_deref().unwrap_or(OTHER_COMPUTER),
+        );
         // Start polling even when the rest of the UI is idle.
         self.repaint.wake_by_ref();
     }
@@ -529,6 +572,7 @@ impl Desktop {
     fn add_paths(&mut self, paths: Vec<PathBuf>, kind: SourceKind) {
         // Drops and native selections only stage items. A different connection or
         // an incoming offer may have arrived while the dialog was open.
+        let first_new = self.unsent_count();
         let mut previews = Vec::new();
         for path in paths {
             if let Some(item) = self.queued.get_mut(&path) {
@@ -538,9 +582,7 @@ impl Desktop {
                 continue;
             }
             let preview = Arc::new(OnceLock::new());
-            if kind != SourceKind::Folder {
-                previews.push((path.clone(), Arc::downgrade(&preview)));
-            }
+            previews.push((path.clone(), Arc::downgrade(&preview)));
             self.queued.insert(
                 path,
                 QueuedItem {
@@ -550,8 +592,11 @@ impl Desktop {
                 },
             );
         }
+        if !previews.is_empty() && !self.queue.waiting.is_empty() {
+            self.queue.reveal = Some(first_new);
+        }
         self.mark_duplicate_names();
-        if self.incoming.is_none() && self.detail.is_none() {
+        if self.incoming.is_none() && self.detail.is_none() && !self.busy() {
             self.result = None;
         }
         if !previews.is_empty() {
@@ -559,13 +604,15 @@ impl Desktop {
             thread::spawn(move || {
                 for (i, (path, slot)) in previews.into_iter().enumerate() {
                     // A removed and re-added path gets an independent preview.
-                    if let Some(slot) = slot.upgrade()
-                        && let Some(info) = Preview::read(&path)
-                    {
-                        let _ = slot.set(info);
+                    if slot.strong_count() == 0 {
+                        continue;
                     }
-                    if i % 64 == 0 {
-                        repaint.wake_by_ref();
+                    let preview = ItemSize::read(&path, || slot.strong_count() == 0).ok();
+                    if let Some(slot) = slot.upgrade() {
+                        let _ = slot.set(preview);
+                        if i % 64 == 0 || matches!(preview, Some(ItemSize::Folder { .. })) {
+                            repaint.wake_by_ref();
+                        }
                     }
                 }
                 repaint.wake_by_ref();
@@ -573,13 +620,20 @@ impl Desktop {
         }
         if self.incoming.is_none() {
             self.page = Page::Transfers;
+            self.queue.open = self.busy();
         }
     }
 
     fn mark_duplicate_names(&mut self) {
         use std::collections::hash_map::Entry;
         let mut names: HashMap<_, &mut bool> = HashMap::new();
-        for (path, item) in &mut self.queued {
+        for (path, item) in self
+            .queue
+            .waiting
+            .iter_mut()
+            .chain([&mut self.queued])
+            .flatten()
+        {
             item.show_parent = false;
             match names.entry(path.file_name()) {
                 Entry::Vacant(slot) => {
@@ -615,6 +669,7 @@ impl Desktop {
         self.error = None;
         self.session_detail = None;
         self.active_transport = None;
+        self.peer_name = None;
         self.pairing = Pairing::Preparing(LinkStatus::Waiting);
     }
 
@@ -623,6 +678,7 @@ impl Desktop {
         self.pairing = Pairing::Idle;
         self.remember_choice = None;
         self.active_transport = None;
+        self.peer_name = None;
         self.incoming = None;
         self.restore_selection();
         self.receiving = false;
@@ -630,11 +686,13 @@ impl Desktop {
         self.preparation = None;
         self.download_preparation = None;
         self.progress = None;
+        self.active_batch = None;
         self.refresh_pending(ctx);
     }
 
     fn request_disconnect(&mut self) {
         if let Some(session) = &self.session {
+            self.queue.running = false;
             session.disconnect();
             self.pairing = Pairing::Disconnecting;
         }
@@ -642,6 +700,7 @@ impl Desktop {
 
     fn cancel_transfer(&mut self) {
         if let Some(session) = &self.session {
+            self.queue.running = false;
             session.cancel_transfer();
             self.result = Some(TransferResult::Canceled);
             self.pairing = Pairing::Disconnecting;
@@ -678,28 +737,6 @@ impl Desktop {
         !self.offered.is_empty()
     }
 
-    fn send_selection(&mut self) {
-        let paths = self.queued.keys().cloned().collect();
-        if self.send_command(Command::Send(paths)) {
-            self.offered = std::mem::take(&mut self.queued);
-            self.error = None;
-            self.result = None;
-            self.awaiting_approval = false;
-            self.preparation = None;
-        }
-    }
-
-    fn restore_selection(&mut self) {
-        if self.sending() {
-            // Keep the original order and preview if a path was dropped again.
-            for (path, item) in self.queued.drain(..) {
-                self.offered.entry(path).or_insert(item);
-            }
-            self.queued = std::mem::take(&mut self.offered);
-            self.mark_duplicate_names();
-        }
-    }
-
     fn session_error(&mut self, error: String) {
         // Unplugging an idle cable can surface as a socket error on either
         // end. Keep the technical detail in diagnostics and let the header
@@ -728,13 +765,19 @@ impl Desktop {
         } else {
             self.error = Some(error);
         }
-        if self.incoming.is_none() {
+        if self.incoming.is_none() && !(self.receiving && self.sending()) {
             self.restore_selection();
             self.preparation = None;
+            self.awaiting_approval = false;
+        } else if self.incoming.is_none() {
+            // A local send is already in the session behind this failed
+            // receive. Its own outcome will decide whether to restore it.
+            self.queue.running = false;
         }
         self.receiving = false;
         self.download_preparation = None;
         self.progress = None;
+        self.active_batch = None;
     }
 
     fn respond_to_transfer(&mut self, accept: bool) {
@@ -760,7 +803,12 @@ impl Desktop {
             };
             let event = match session.events.try_recv() {
                 Ok(event) => event,
-                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Drain incoming offers and disconnections before starting
+                    // another batch, even when events arrive in the same frame.
+                    self.advance_queue();
+                    return;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.disconnect(ctx);
                     return;
@@ -795,19 +843,49 @@ impl Desktop {
                     self.compare(code, Some(!replacing), replacing)
                 }
                 Event::Remembered => self.remembered = true,
-                Event::Paired => {
+                Event::Paired { peer_name } => {
                     if !matches!(self.pairing, Pairing::Disconnecting) {
+                        self.peer_name = peer_name;
                         self.pairing = Pairing::Paired;
                     }
                 }
                 Event::AwaitingApproval(waiting) => self.awaiting_approval = waiting,
-                Event::Incoming { names, bytes } => {
-                    self.incoming = Some(Incoming { names, bytes });
+                Event::Incoming { items, bytes } => {
+                    self.incoming = Some(TransferInfo {
+                        peer_name: self.peer_label().to_owned(),
+                        items,
+                        bytes,
+                        destination: None,
+                        metrics: None,
+                    });
+                    self.queue.open = false;
                     self.detail = None;
                     self.page = Page::Transfers;
                 }
+                Event::Sending {
+                    items,
+                    bytes,
+                    destination,
+                } => {
+                    self.active_batch = Some(TransferInfo {
+                        peer_name: self.peer_label().to_owned(),
+                        items,
+                        bytes,
+                        destination,
+                        metrics: None,
+                    });
+                }
                 Event::IncomingClosed { accepted } => {
-                    self.incoming = None;
+                    let incoming = self.incoming.take();
+                    if accepted {
+                        self.active_batch = incoming.map(|mut batch| {
+                            batch.destination = self
+                                .destination
+                                .as_deref()
+                                .map(usb_direct_transfer::display_path);
+                            batch
+                        });
+                    }
                     self.receiving = accepted;
                     self.download_preparation = None;
                 }
@@ -825,40 +903,19 @@ impl Desktop {
                     receiving,
                     done,
                     total,
+                    file,
                     sampled_at,
                 } => match &mut self.progress {
                     Some(progress) if progress.receiving == receiving => {
-                        progress.sampled_at = sampled_at;
-                        progress.done = done;
-                        progress.total = total;
+                        progress.sample(sampled_at, done, total, file);
                     }
                     _ => {
-                        self.progress = Some(Progress {
-                            receiving,
-                            started: sampled_at,
-                            sampled_at,
-                            initial: done,
-                            done,
-                            total,
-                        });
+                        self.progress =
+                            Some(Progress::new(receiving, file, sampled_at, done, total));
                     }
                 },
                 Event::Completed { receiving, summary } => {
-                    let saved_to = if receiving {
-                        self.destination.clone()
-                    } else {
-                        None
-                    };
-                    self.result = Some(TransferResult::Completed { saved_to, summary });
-                    self.progress = None;
-                    if receiving {
-                        self.receiving = false;
-                        self.download_preparation = None;
-                        self.refresh_pending(ctx);
-                    } else {
-                        self.offered.clear();
-                        self.preparation = None;
-                    }
+                    self.complete_transfer(ctx, receiving, summary);
                 }
                 Event::Error(error) => self.session_error(error),
                 Event::Disconnected => self.disconnect(ctx),
@@ -872,6 +929,7 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Process link loss before a new attachment arriving in the same frame.
         self.update_session(ctx);
+        self.update_title(ctx);
         self.update_background(ctx);
         self.update_picker(ctx);
         let dropped: Vec<_> = ctx.input(|input| {
@@ -895,14 +953,12 @@ impl eframe::App for Desktop {
             .and_then(|path| path.to_str())
             .unwrap_or_default();
         storage.set_string(DESTINATION_KEY, destination.to_owned());
+        storage.set_string(COMPACT_LAYOUT_KEY, "1".into());
     }
 }
 
 fn display_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
+    usb_direct_transfer::display_path(path.file_name().map_or(path, Path::new))
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -958,17 +1014,9 @@ mod tests {
     #[test]
     fn transfer_rate_excludes_resumed_bytes_and_waits_for_a_sample() {
         let started = Instant::now();
-        let mut progress = Progress {
-            receiving: true,
-            started,
-            sampled_at: started,
-            initial: 800,
-            done: 800,
-            total: 1000,
-        };
+        let mut progress = Progress::new(true, None, started, 800, 1000);
         assert_eq!(progress.rate(started), None);
-        progress.sampled_at += Duration::from_secs(2);
-        progress.done += 100;
+        progress.sample(started + Duration::from_secs(2), 900, 1000, None);
         assert_eq!(progress.rate(progress.sampled_at), Some(50.0));
         assert_eq!(
             progress.rate(progress.sampled_at + Duration::from_secs(4)),

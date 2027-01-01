@@ -24,4 +24,7 @@ for arg in "$@"; do
         --check|--help|-h) exec ./target/release/usb-ncm "$@" ;;
     esac
 done
+# Fail before sudo on a blocked port. The elevated helper repeats the checks
+# against the connection present after the prompt.
+./target/release/usb-ncm --check "$@" >/dev/null
 exec sudo -- "$PWD/target/release/usb-ncm" "$@"

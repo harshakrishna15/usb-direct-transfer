@@ -5,7 +5,18 @@
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod ntb;
+#[cfg(target_os = "linux")]
+mod safety;
+#[cfg(target_os = "linux")]
+mod speed;
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "Non-Linux helper tests only use the packet filter constants"
+    )
+)]
 mod wire;
 
 #[cfg(target_os = "linux")]

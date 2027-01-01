@@ -14,6 +14,7 @@ use std::{
 pub(super) struct Candidate {
     pub key: String,
     pub available: bool,
+    pub blocked: Option<String>,
 }
 
 impl Candidate {
@@ -41,6 +42,9 @@ impl Candidate {
         Some(Self {
             key: format!("{port}:{number}"),
             available,
+            blocked: super::safety::UsbPort::inspect(device)
+                .err()
+                .map(|error| format!("{error:#}")),
         })
     }
 }
@@ -133,6 +137,93 @@ impl Drop for Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::safety::UsbPort;
+
+    fn mac() -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let device = root.path().join("3-4");
+        fs::create_dir_all(device.join("port/peer")).unwrap();
+        fs::create_dir_all(device.join("port/connector")).unwrap();
+        fs::write(device.join("devnum"), "11\n").unwrap();
+        fs::write(device.join("authorized"), "1\n").unwrap();
+        (root, device)
+    }
+
+    #[test]
+    fn only_direct_authorized_devices_qualify_and_replacement_ends_monitoring() {
+        let (root, device) = mac();
+        let port = UsbPort::inspect(&device).unwrap();
+        assert!(!port.monitored());
+        assert!(port.description().contains("unavailable"));
+        assert!(port.description().contains("unknown"));
+        assert!(Candidate::inspect(&device).unwrap().blocked.is_none());
+        fs::write(device.join("devnum"), "12").unwrap();
+        assert!(port.check().is_err());
+        fs::write(device.join("authorized"), "0").unwrap();
+        assert!(
+            Candidate::inspect(&device)
+                .unwrap()
+                .blocked
+                .unwrap()
+                .contains("authorized")
+        );
+        fs::write(device.join("authorized"), "1").unwrap();
+        let hub = root.path().join("3-4.1");
+        fs::rename(&device, &hub).unwrap();
+        assert!(
+            Candidate::inspect(&hub)
+                .unwrap()
+                .blocked
+                .unwrap()
+                .contains("hub")
+        );
+    }
+
+    #[test]
+    fn both_power_directions_are_valid_but_an_incompatible_data_role_is_blocked() {
+        let (_root, device) = mac();
+        let connector = device.join("port/connector");
+        fs::write(connector.join("data_role"), "[host] device\n").unwrap();
+        for (role, expected) in [("[source] sink", "supply"), ("source [sink]", "receive")] {
+            fs::write(connector.join("power_role"), role).unwrap();
+            let port = UsbPort::inspect(&device).unwrap();
+            assert!(port.description().contains(expected));
+            assert_eq!(
+                fs::read_to_string(connector.join("power_role")).unwrap(),
+                role
+            );
+            fs::write(connector.join("data_role"), "host").unwrap();
+            port.check().unwrap();
+            fs::write(connector.join("data_role"), "host [device]").unwrap();
+            assert!(port.check().is_err());
+            assert!(UsbPort::inspect(&device).is_err());
+            fs::write(connector.join("data_role"), "[host] device").unwrap();
+        }
+    }
+
+    #[test]
+    fn both_logical_ports_are_checked_and_only_this_connector_matters() {
+        let (root, device) = mac();
+        let other = root.path().join("3-5/port");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("over_current_count"), "1").unwrap();
+        for path in ["port/over_current_count", "port/peer/over_current_count"] {
+            let counter = device.join(path);
+            fs::write(&counter, "0\n").unwrap();
+            let port = UsbPort::inspect(&device).unwrap();
+            assert!(port.monitored());
+            port.check().unwrap();
+            for value in ["1", "4294967295", "-1", "?", ""] {
+                fs::write(&counter, value).unwrap();
+                assert!(port.check().is_err());
+                assert!(UsbPort::inspect(&device).is_err());
+                assert_eq!(fs::read_to_string(&counter).unwrap(), value);
+            }
+            fs::remove_file(&counter).unwrap();
+            assert!(port.check().is_err());
+            fs::write(&counter, "0").unwrap();
+        }
+    }
 
     #[test]
     fn decline_and_missing_authentication_agent_are_distinct_errors() {

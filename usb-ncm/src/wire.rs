@@ -7,3 +7,4 @@ pub const DISCOVERY_V6: Ipv6Addr = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x8ce0, 
 pub const DISCOVERY: &[u8; 8] = b"UDT1HERE";
 pub const BENCH_DISCOVERY: &[u8; 8] = b"UDB1HERE";
 pub const MAC_USB_PRODUCT_IDS: [&str; 3] = ["1902", "1903", "1905"];
+pub const CABLE_GUIDANCE: &str = "Use a dry, undamaged USB-C to USB-C data cable directly between computers. Never use a passive USB-A to USB-A cable, splitter or power injector. Stop if a connector gets unusually hot. This app cannot verify wiring or turn off USB power.";

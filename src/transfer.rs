@@ -1,9 +1,13 @@
+mod delta;
+mod items;
+mod payload;
 mod resume;
 mod staging_batch;
 mod streaming;
 
 use anyhow::{Context, Result, bail, ensure};
 use filetime::FileTime;
+pub use items::{ItemSize, TransferItem};
 use resume::Checkpoints;
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -17,16 +21,16 @@ use std::time::{Duration, Instant};
 const STAGING_DIRECTORY: &str = ".usb-direct-transfer";
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+pub(crate) const MAX_FOLDER_LABEL: usize = 4096;
 const CHUNK: usize = 1024 * 1024;
-const PARALLEL_CHECKSUM_MIN_BYTES: u64 = 32 * 1024 * 1024;
 const PUBLICATION_BATCH_SIZE: usize = 32;
 const STATE_VERSION: u32 = 1;
 const STAGING_MARKER: &[u8] = b"usb-direct-transfer staging v1\n";
 const PREPARING: usize = u32::MAX as usize;
 const PUBLISHED: usize = 0;
 
-pub trait ReadWrite: Read + Write {}
-impl<T: Read + Write + ?Sized> ReadWrite for T {}
+pub trait ReadWrite: Read + Write + Send {}
+impl<T: Read + Write + Send + ?Sized> ReadWrite for T {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -36,6 +40,15 @@ pub struct Manifest {
     checkpoints: BTreeMap<usize, Checkpoints>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stream_id: Option<String>,
+    // A wire option only. Never change the staging key or checkpoint offsets.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) deflate_1m: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) reuse_1m: bool,
+    // Optional desktop display labels. Kept outside Root so they don't affect
+    // the staging ID, validation of relative paths or file publication.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) source_folders: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,7 +98,57 @@ impl Modified {
 pub struct Prepared {
     pub manifest: Manifest,
     pub(crate) bytes: u64,
+    // A local hint for the current connection. It must never affect file
+    // identity, checkpoint selection or the serialized offer.
+    pub(crate) usb3_speed: Option<crate::network::Usb3Speed>,
+    parents: Vec<PathBuf>,
     sources: Vec<Option<Source>>,
+}
+
+/// A sampled position in the offer, using the same relative names on both ends.
+#[derive(Debug)]
+pub struct FileProgress {
+    pub root: usize,
+    pub path: String,
+    pub number: usize,
+    pub count: usize,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CopyProgress {
+    pub done: u64,
+    pub total: u64,
+    // Manifest index and byte offset, including any verified prefix.
+    pub file: Option<(usize, u64)>,
+}
+
+impl CopyProgress {
+    fn start(done: u64, total: u64, report: &mut impl FnMut(Self)) -> Self {
+        let initial = Self {
+            done,
+            total,
+            file: None,
+        };
+        report(initial);
+        initial
+    }
+
+    fn copying<'a>(
+        &'a mut self,
+        index: usize,
+        mut offset: u64,
+        report: &'a mut impl FnMut(Self),
+    ) -> impl FnMut(u64) -> Result<()> + 'a {
+        move |bytes| {
+            self.done += bytes;
+            offset += bytes;
+            self.file = Some((index, offset));
+            report(*self);
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -110,7 +173,7 @@ impl OfferPreview {
     }
 
     pub(crate) fn verify(&self, manifest: &Manifest) -> Result<()> {
-        let (_, bytes) = describe(manifest)?;
+        let bytes = describe(manifest)?;
         ensure!(
             bytes == self.bytes
                 && self
@@ -226,6 +289,14 @@ pub struct Summary {
     pub additional_renamed: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub additional_skipped: usize,
+    /// Original bytes verified against existing files in the destination.
+    /// Excludes bytes saved by compression and partial transfer checkpoints.
+    #[serde(default, skip_serializing_if = "is_zero_bytes")]
+    pub reused_bytes: u64,
+}
+
+fn is_zero_bytes(bytes: &u64) -> bool {
+    *bytes == 0
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -244,6 +315,13 @@ pub struct Pending {
 }
 
 impl Manifest {
+    pub(crate) fn offer_compression(&mut self) {
+        let eligible = self.entries().any(|entry| {
+            matches!(entry.kind, Kind::File { bytes, .. } if bytes >= payload::MIN_BLOCK as u64)
+        });
+        self.deflate_1m = eligible;
+    }
+
     pub(crate) fn is_streaming(&self) -> bool {
         self.stream_id.is_some()
     }
@@ -285,6 +363,39 @@ impl Manifest {
 
     fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.roots.iter().flat_map(|root| root.entries.iter())
+    }
+
+    // Both copy loops visit entries in manifest order. Walk the names once,
+    // skipping directories and formatting paths only for visible samples.
+    pub(crate) fn progress_files(&self) -> impl FnMut((usize, u64)) -> Option<FileProgress> + '_ {
+        let count = self
+            .entries()
+            .filter(|entry| matches!(entry.kind, Kind::File { .. }))
+            .count();
+        let mut files = self
+            .roots
+            .iter()
+            .enumerate()
+            .flat_map(|(root, item)| item.entries.iter().map(move |entry| (root, entry)))
+            .enumerate()
+            .filter_map(|(index, (root, entry))| match entry.kind {
+                Kind::Directory => None,
+                Kind::File { bytes, .. } => Some((index, root, entry, bytes)),
+            })
+            .enumerate()
+            .peekable();
+        move |(index, done)| {
+            while files.next_if(|(_, (i, ..))| *i < index).is_some() {}
+            let &(n, (i, root, entry, total)) = files.peek()?;
+            (i == index).then(|| FileProgress {
+                root,
+                path: wire_path(&self.roots[root].name, &entry.relative),
+                number: n + 1,
+                count,
+                done,
+                total,
+            })
+        }
     }
 
     fn id(&self) -> Result<String> {
@@ -333,7 +444,11 @@ pub(crate) fn scan_batch(
         skipped: Vec::new(),
         checkpoints: BTreeMap::new(),
         stream_id: None,
+        deflate_1m: false,
+        reuse_1m: false,
+        source_folders: Vec::new(),
     };
+    let mut parents = Vec::new();
     let mut sources = SourceScan::default();
     scanned(0, 0);
     for path in paths {
@@ -374,6 +489,7 @@ pub(crate) fn scan_batch(
         )
         .with_context(|| format!("Cannot read {}", display_path(path)))?;
         if !root.entries.is_empty() {
+            parents.push(path.parent().unwrap_or(Path::new("")).to_owned());
             manifest.roots.push(root);
         }
     }
@@ -391,6 +507,8 @@ pub(crate) fn scan_batch(
     Ok(Prepared {
         manifest,
         bytes: sources.bytes,
+        usb3_speed: None,
+        parents,
         sources: sources.files,
     })
 }
@@ -460,6 +578,12 @@ impl Prepared {
     }
 }
 
+fn is_staging(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == STAGING_DIRECTORY)
+        && verify_marker(path).is_ok()
+}
+
 fn scan(
     path: &Path,
     relative: Vec<String>,
@@ -484,11 +608,7 @@ fn scan(
             .skipped
             .push(format!("{} (link)", raw_wire_path(&root.name, &relative)));
     } else if metadata.is_dir() {
-        if path
-            .file_name()
-            .is_some_and(|name| name == STAGING_DIRECTORY)
-            && verify_marker(path).is_ok()
-        {
+        if is_staging(path) {
             sources.skipped.push(format!(
                 "{} (transfer staging data)",
                 raw_wire_path(&root.name, &relative)
@@ -608,8 +728,17 @@ fn hash_source(
     Ok((hex_digest(hasher.finish()), checkpoints))
 }
 
-pub fn describe(manifest: &Manifest) -> Result<(Vec<String>, u64)> {
+pub(crate) fn describe(manifest: &Manifest) -> Result<u64> {
     ensure!(!manifest.roots.is_empty(), "Empty transfer");
+    ensure!(
+        manifest.source_folders.is_empty()
+            || (manifest.source_folders.len() == manifest.roots.len()
+                && manifest
+                    .source_folders
+                    .iter()
+                    .all(|path| path.len() <= 4096)),
+        "Invalid source folder labels"
+    );
     ensure!(
         manifest.entries().count() + manifest.skipped.len() <= MAX_ENTRIES,
         "Too many items"
@@ -686,14 +815,7 @@ pub fn describe(manifest: &Manifest) -> Result<(Vec<String>, u64)> {
             .is_none_or(|(&last, _)| last < index),
         "Transfer checkpoints refer to an unknown file"
     );
-    Ok((
-        manifest
-            .roots
-            .iter()
-            .map(|root| display_name(&root.name))
-            .collect(),
-        total,
-    ))
+    Ok(total)
 }
 
 pub(crate) struct ResumeVerification<F> {
@@ -714,13 +836,14 @@ impl ResumeVerification<fn(u64, u64)> {
 pub(crate) fn send(
     stream: &mut impl ReadWrite,
     prepared: &Prepared,
-    resume: ResumeVerification<impl FnMut(u64, u64) + Send>,
-    mut progress: impl FnMut(u64, u64),
+    mut resume: ResumeVerification<impl FnMut(u64, u64) + Send>,
+    mut progress: impl FnMut(CopyProgress),
 ) -> Result<()> {
+    let total = describe(&prepared.manifest)?;
+    let reuse = delta::send(stream, prepared, &mut resume)?;
     if prepared.manifest.is_streaming() {
-        return streaming::send(stream, prepared, resume, progress);
+        return streaming::send(stream, prepared, &reuse, resume, progress);
     }
-    let (_, total) = describe(&prepared.manifest)?;
     let entries: Vec<_> = prepared.manifest.entries().collect();
     let first = read_prepared(stream)?;
     let with_checkpoints = first == resume::REQUESTS_WITH_CHECKPOINTS;
@@ -767,9 +890,13 @@ pub(crate) fn send(
         requested_bytes += bytes - offset;
         requests.push((index, checkpoint, offset));
     }
-    let mut completed = total - requested_bytes;
-    progress(completed, total);
-    let mut buffer = vec![0; CHUNK];
+    let mut copy = CopyProgress::start(total - requested_bytes, total, &mut progress);
+    let mut output = payload::Sender::new(
+        stream,
+        vec![0; CHUNK],
+        prepared.manifest.deflate_1m,
+        prepared.usb3_speed,
+    );
     for (index, checkpoint, offset) in requests {
         let entry = entries[index];
         let Kind::File { bytes, sha256 } = &entry.kind else {
@@ -795,17 +922,13 @@ pub(crate) fn send(
         } else {
             digest::Context::new(&digest::SHA256)
         };
-        copy_payload(
+        output.file(
             &mut source,
-            stream,
             *bytes - offset,
-            &mut buffer,
+            false,
+            reuse.get(&index).map(|b| (b, offset)),
             &mut hasher,
-            |size| {
-                completed += size;
-                progress(completed, total);
-                Ok(())
-            },
+            copy.copying(index, offset, &mut progress),
         )?;
         ensure!(
             hex_digest(hasher.finish()) == *sha256,
@@ -813,7 +936,8 @@ pub(crate) fn send(
             display_path(path)
         );
     }
-    stream.flush()?;
+    output.wire.flush()?;
+    drop(output);
     ensure!(
         read_prepared(stream)? == PUBLISHED,
         "Missing publication confirmation"
@@ -828,6 +952,7 @@ struct FileRequest<'a> {
     sha256: &'a str,
     prefix: Option<resume::VerifiedPrefix>,
     offset: u64,
+    basis: Option<delta::Basis>,
 }
 
 pub(crate) struct Destination {
@@ -884,10 +1009,10 @@ pub(crate) fn receive(
     manifest: &Manifest,
     to: &Destination,
     cancelled: &AtomicBool,
-    resume: ResumeVerification<impl FnMut(u64, u64)>,
-    mut progress: impl FnMut(u64, u64),
+    mut resume: ResumeVerification<impl FnMut(u64, u64)>,
+    mut progress: impl FnMut(CopyProgress),
 ) -> Result<Summary> {
-    let (_, total) = describe(manifest)?;
+    let total = describe(manifest)?;
     let Destination {
         directory, base, ..
     } = to;
@@ -948,6 +1073,7 @@ pub(crate) fn receive(
                     bytes: *bytes,
                     sha256,
                     is_staged,
+                    basis: None,
                 });
             } else {
                 require_directory(&saved_path)?;
@@ -955,30 +1081,36 @@ pub(crate) fn receive(
             }
         }
     }
+    let mut input = payload::Receiver::new(stream, manifest.deflate_1m, cancelled);
+    let duplicates = delta::receive(
+        &mut input,
+        directory,
+        manifest,
+        &state,
+        &mut files,
+        &mut resume,
+    )?;
+    staged_roots.retain(|index| duplicates.roots.binary_search(index).is_err());
+    for &index in &duplicates.roots {
+        state.published[index] = Some(manifest.roots[index].name.clone());
+    }
     if manifest.is_streaming() {
         streaming::receive(
-            stream,
+            &mut input,
             &stage,
             files,
             total,
-            cancelled,
             existing_stage.then_some(resume),
             &mut progress,
         )?;
     } else {
-        receive_prehashed_files(
-            stream,
-            &stage,
-            manifest,
-            files,
-            total,
-            cancelled,
-            &mut progress,
-        )?;
+        receive_prehashed_files(&mut input, &stage, manifest, files, total, &mut progress)?;
     }
+    summary.reused_bytes = duplicates.bytes() + input.reused_bytes;
 
     let mut tick = || preparing_pulse(stream, &mut next_pulse, cancelled);
     tick()?;
+    duplicates.verify(&mut tick)?;
     let mut reserved = HashSet::new();
     let mut choices_by_name = HashMap::new();
     for &index in &staged_roots {
@@ -1012,10 +1144,23 @@ pub(crate) fn receive(
         // A previous process may have stopped between a rename and its sync.
         sync_publication(directory, &stage)?;
     }
-    if !staged_roots.is_empty() {
+    if !staged_roots.is_empty() || !duplicates.roots.is_empty() {
         // The journal records every destination before any staged item moves.
         // The source's presence distinguishes planned items from published ones.
         write_state(&stage, &state)?;
+    }
+
+    // Only retire our own placeholders, after the journal points to the
+    // verified existing copies. Never rename or change their metadata.
+    for &index in &duplicates.roots {
+        tick()?;
+        rename_noreplace(
+            &stage_item(&stage, index),
+            &stage.join(format!(".partial-duplicate-{index}")),
+        )?;
+    }
+    if !duplicates.roots.is_empty() {
+        sync_directory(&stage)?;
     }
 
     for group in staged_roots.chunks(PUBLICATION_BATCH_SIZE) {
@@ -1047,6 +1192,7 @@ pub(crate) fn receive(
             }
         }
     }
+    duplicates.verify(&mut tick)?;
     tick()?;
     write_integer(stream, PUBLISHED)?;
     stream.flush()?;
@@ -1061,20 +1207,22 @@ struct StagedFile<'a> {
     bytes: u64,
     sha256: &'a str,
     is_staged: bool,
+    basis: Option<delta::Basis>,
 }
 
 fn receive_prehashed_files(
-    stream: &mut impl ReadWrite,
+    input: &mut payload::Receiver<impl ReadWrite>,
     stage: &Path,
     manifest: &Manifest,
     files: Vec<StagedFile<'_>>,
     total: u64,
-    cancelled: &AtomicBool,
-    mut progress: impl FnMut(u64, u64),
+    mut progress: impl FnMut(CopyProgress),
 ) -> Result<()> {
     let mut requests = Vec::new();
     let mut remaining = 0;
-    let mut buffer = vec![0; CHUNK];
+    let cancelled = input.cancelled;
+    let stream = &mut *input.wire;
+    let buffer = &mut input.buffer;
     let mut next_pulse = Instant::now() + Duration::from_secs(1);
     let mut tick = || preparing_pulse(stream, &mut next_pulse, cancelled);
     for StagedFile {
@@ -1083,10 +1231,11 @@ fn receive_prehashed_files(
         bytes,
         sha256,
         is_staged,
+        basis,
     } in files
     {
         tick()?;
-        if matches_file(&path, bytes, sha256, &mut buffer, &mut tick)? {
+        if matches_file(&path, bytes, sha256, buffer, &mut tick)? {
             continue;
         }
         ensure!(
@@ -1096,12 +1245,12 @@ fn receive_prehashed_files(
         );
         let part = resume::path(stage, index);
         if bytes <= staging_batch::MAX_SMALL_FILE
-            && staging_batch::recover(&part, &path, bytes, sha256, &mut buffer, &mut tick)?
+            && staging_batch::recover(&part, &path, bytes, sha256, buffer, &mut tick)?
         {
             continue;
         }
         let (prefix, offset) = if let Some(checkpoints) = manifest.checkpoints.get(&index) {
-            let prefix = checkpoints.verify_saved(&part, &mut buffer, &mut tick)?;
+            let prefix = checkpoints.verify_saved(&part, buffer, &mut tick)?;
             let offset = prefix
                 .as_ref()
                 .map_or(Ok(0), |prefix| checkpoints.offset(prefix.checkpoint))?;
@@ -1116,6 +1265,7 @@ fn receive_prehashed_files(
             sha256,
             prefix,
             offset,
+            basis,
         });
         remaining += bytes - offset;
     }
@@ -1124,12 +1274,17 @@ fn receive_prehashed_files(
         let mut writer = io::BufWriter::new(&mut *stream);
         // Older peers never advertise checkpoints, so they receive the
         // original index-only request format.
-        let resuming = requests.iter().any(|request| request.prefix.is_some());
+        // A small identical member of a changed folder still needs a local
+        // copy in the new tree. The offer already supplies its full checksum.
+        let network = requests
+            .iter()
+            .filter(|request| !request.basis.as_ref().is_some_and(delta::Basis::local_only));
+        let resuming = network.clone().any(|request| request.prefix.is_some());
         if resuming {
             write_integer(&mut writer, resume::REQUESTS_WITH_CHECKPOINTS)?;
         }
-        write_integer(&mut writer, requests.len())?;
-        for request in &requests {
+        write_integer(&mut writer, network.clone().count())?;
+        for request in network {
             write_integer(&mut writer, request.index)?;
             if resuming {
                 let checkpoint = request
@@ -1141,25 +1296,20 @@ fn receive_prehashed_files(
         }
         writer.flush()?;
     }
-    let mut completed = total - remaining;
-    progress(completed, total);
+    let mut copy = CopyProgress::start(total - remaining, total, &mut progress);
     let mut small_files = staging_batch::Batch::default();
     let received = (|| -> Result<()> {
         for request in requests {
             ensure!(!cancelled.load(Ordering::Relaxed), "Download canceled");
             let keep_partial = manifest.checkpoints.contains_key(&request.index);
+            let copied = copy.copying(request.index, request.offset, &mut progress);
             receive_file(
-                stream,
+                input,
                 stage,
                 request,
                 keep_partial,
-                &mut buffer,
                 &mut small_files,
-                |size| {
-                    completed += size;
-                    progress(completed, total);
-                    Ok(())
-                },
+                copied,
             )?;
         }
         Ok(())
@@ -1169,11 +1319,10 @@ fn receive_prehashed_files(
 }
 
 fn receive_file(
-    stream: &mut impl Read,
+    input: &mut payload::Receiver<impl ReadWrite>,
     stage: &Path,
     request: FileRequest<'_>,
     keep_partial: bool,
-    buffer: &mut [u8],
     small_files: &mut staging_batch::Batch,
     copied: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
@@ -1184,6 +1333,7 @@ fn receive_file(
         sha256,
         prefix,
         offset,
+        basis,
     } = request;
     let grouped = !keep_partial && bytes <= staging_batch::MAX_SMALL_FILE;
     if !grouped {
@@ -1209,11 +1359,10 @@ fn receive_file(
         };
         file.set_len(offset)?;
         file.seek(SeekFrom::Start(offset))?;
-        copy_payload(
-            stream,
+        input.file(
             &mut file,
             bytes - offset,
-            buffer,
+            basis.as_ref().map(|b| (b, offset)),
             &mut hasher,
             copied,
         )?;
@@ -1226,11 +1375,10 @@ fn receive_file(
             .prefix(".partial-")
             .tempfile_in(stage)?;
         let mut hasher = digest::Context::new(&digest::SHA256);
-        copy_payload(
-            stream,
+        input.file(
             part.as_file_mut(),
             bytes,
-            buffer,
+            basis.as_ref().map(|b| (b, 0)),
             &mut hasher,
             copied,
         )?;
@@ -1737,7 +1885,9 @@ fn wire_path(root: &str, relative: &[String]) -> String {
     display_name(&raw_wire_path(root, relative))
 }
 
-fn display_path(path: &Path) -> String {
+/// Escape control and directional formatting characters in a displayed path.
+/// Always retain the original path separately for filesystem access.
+pub fn display_path(path: &Path) -> String {
     display_name(&path.to_string_lossy())
 }
 
@@ -1920,90 +2070,6 @@ fn copy_hashed(
         copied(count as u64)?;
     }
     Ok(())
-}
-
-fn copy_payload(
-    source: &mut impl Read,
-    destination: &mut impl Write,
-    bytes: u64,
-    buffer: &mut [u8],
-    hasher: &mut digest::Context,
-    copied: impl FnMut(u64) -> Result<()>,
-) -> Result<()> {
-    copy_and_hash_payload(
-        bytes,
-        buffer,
-        hasher,
-        |chunk| {
-            source.read_exact(chunk)?;
-            destination.write_all(chunk)
-        },
-        copied,
-    )
-}
-
-fn copy_and_hash_payload(
-    mut bytes: u64,
-    buffer: &mut [u8],
-    hasher: &mut digest::Context,
-    mut transfer_chunk: impl FnMut(&mut [u8]) -> io::Result<()>,
-    mut copied: impl FnMut(u64) -> Result<()>,
-) -> Result<()> {
-    use std::{sync::mpsc, thread};
-
-    if bytes < PARALLEL_CHECKSUM_MIN_BYTES
-        || !thread::available_parallelism().is_ok_and(|cores| cores.get() > 1)
-    {
-        while bytes > 0 {
-            let count = bytes.min(buffer.len() as u64) as usize;
-            let chunk = &mut buffer[..count];
-            transfer_chunk(chunk)?;
-            hasher.update(chunk);
-            bytes -= count as u64;
-            copied(count as u64)?;
-        }
-        return Ok(());
-    }
-
-    // Hash each filled buffer in order while the transfer uses the other one.
-    let mut spare = vec![0; buffer.len()];
-    thread::scope(|scope| {
-        let (recycle, available) = mpsc::sync_channel(2);
-        let (submit, submitted) = mpsc::sync_channel::<(&mut [u8], usize)>(1);
-        recycle.send(buffer).expect("both checksum buffers fit");
-        recycle
-            .send(spare.as_mut_slice())
-            .expect("both checksum buffers fit");
-        let worker = thread::Builder::new().spawn_scoped(scope, move || {
-            while let Ok((buffer, count)) = submitted.recv() {
-                hasher.update(&buffer[..count]);
-                if recycle.send(buffer).is_err() {
-                    break;
-                }
-            }
-        })?;
-
-        let result = (|| -> Result<()> {
-            while bytes > 0 {
-                let buffer = available.recv().context("Checksum worker stopped")?;
-                let count = bytes.min(buffer.len() as u64) as usize;
-                transfer_chunk(&mut buffer[..count])?;
-                submit
-                    .send((buffer, count))
-                    .map_err(|_| anyhow::anyhow!("Checksum worker stopped"))?;
-                bytes -= count as u64;
-                copied(count as u64)?;
-            }
-            Ok(())
-        })();
-
-        // Keep the recycle queue alive while the worker finishes submitted data.
-        drop(submit);
-        worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("Checksum worker stopped"))?;
-        result
-    })
 }
 
 fn matches_file(
@@ -2250,7 +2316,7 @@ mod tests {
         stream: &mut impl ReadWrite,
         manifest: &Manifest,
         to: &Path,
-        progress: impl FnMut(u64, u64),
+        mut progress: impl FnMut(u64, u64),
     ) -> Result<Summary> {
         super::receive(
             stream,
@@ -2258,7 +2324,7 @@ mod tests {
             &Destination::open(to)?,
             &AtomicBool::new(false),
             ResumeVerification::silent(false),
-            progress,
+            |sample| progress(sample.done, sample.total),
         )
     }
 
@@ -2305,6 +2371,123 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn reuse_rejects_invalid_requests_masks_and_duplicate_claims() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("video.mp4");
+        File::create(&src)?.set_len(2 * CHUNK as u64)?;
+        let paths = std::slice::from_ref(&src);
+        let mut batch = scan_batch(paths, &AtomicBool::new(false), |_, _| {})?;
+        batch.enable_streaming(paths)?;
+        let id = batch.manifest.id()?;
+        batch.manifest.reuse_1m = true;
+        assert_eq!(id, batch.manifest.id()?);
+        for (words, message) in [
+            (vec![2], "comparison count"),
+            (vec![1, 1], "Unknown file"),
+            (vec![1, 0, 0], "comparison length"),
+            (vec![1, 0, 3], "comparison length"),
+            (vec![1, 0, 2, 1], "comparison reply"),
+            (vec![1, 0, 2, 2, 0, 4], "match bits"),
+            (vec![1, 0, 2, 2, 0, 1, 1, 0], "Unverified duplicate"),
+            (vec![1, 0, 2, 2, 0, 3, 1, 1], "Unexpected duplicate"),
+        ] {
+            let mut incoming = Vec::new();
+            for n in words {
+                write_integer(&mut incoming, n)?;
+            }
+            let mut wire = Exchange::new(&incoming);
+            let err =
+                send(&mut wire, &batch, ResumeVerification::silent(true), |_| {}).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn matching_block_hashes_cannot_replace_whole_file_verification() -> Result<()> {
+        let from = tempfile::tempdir()?;
+        let to = tempfile::tempdir()?;
+        let original = vec![42; CHUNK];
+        let src = from.path().join("clip.mp4");
+        let dst = to.path().join("clip.mp4");
+        fs::write(&src, &original)?;
+        fs::write(&dst, &original)?;
+        let mut batch = prepare(&[src])?;
+        batch.manifest.reuse_1m = true;
+        let mut data = Vec::new();
+        write_integer(&mut data, 1)?;
+        data.extend_from_slice(digest::digest(&digest::SHA256, &original).as_ref());
+        data.extend_from_slice(&[0; 32]);
+        let mut wire = Exchange::new(&data);
+        let err = receive(&mut wire, &batch.manifest, to.path(), |_, _| {}).unwrap_err();
+        assert!(
+            err.to_string().contains("Full checksum mismatch"),
+            "{err:#}"
+        );
+        assert!(fs::read(&dst)? == original);
+        assert!(!to.path().join("clip (2).mp4").exists());
+        assert!(confirm_receipt(to.path(), &batch.manifest).is_err());
+        // Retrying with the correct checksum must reuse the original and
+        // survive a second retry after a lost publication acknowledgement.
+        data.truncate(data.len() - 32);
+        data.extend_from_slice(digest::digest(&digest::SHA256, &original).as_ref());
+        let mut wire = Exchange::new(&data);
+        let summary = receive(&mut wire, &batch.manifest, to.path(), |_, _| {})?;
+        assert_eq!(summary.reused_bytes, CHUNK as u64);
+        let mut retry = Exchange::default();
+        receive(&mut retry, &batch.manifest, to.path(), |_, _| {})?;
+        confirm_receipt(to.path(), &batch.manifest)?;
+        assert!(fs::read(&dst)? == original);
+        assert!(!to.path().join("clip (2).mp4").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn corrupted_payload_mixed_with_local_blocks_is_not_published() -> Result<()> {
+        let from = tempfile::tempdir()?;
+        let to = tempfile::tempdir()?;
+        let src = from.path().join("movie.mov");
+        let dst = to.path().join("movie.mov");
+        let mut data = vec![42; CHUNK + 4];
+        fs::write(&src, &data)?;
+        data[CHUNK..].copy_from_slice(b"prev");
+        fs::write(&dst, &data)?;
+        let mut batch = prepare(&[src])?;
+        batch.manifest.reuse_1m = true;
+        let mut incoming = Vec::new();
+        write_integer(&mut incoming, 2)?;
+        for part in [
+            &data[..CHUNK],
+            &[42; 4],
+            &fs::read(from.path().join("movie.mov"))?,
+        ] {
+            incoming.extend_from_slice(digest::digest(&digest::SHA256, part).as_ref());
+        }
+        incoming.extend_from_slice(b"oops");
+        let mut wire = Exchange::new(&incoming);
+        let err = receive(&mut wire, &batch.manifest, to.path(), |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("Checksum mismatch"), "{err:#}");
+        assert!(fs::read(dst)? == data);
+        assert!(!to.path().join("movie (2).mov").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_in_staging_cannot_truncate_an_existing_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("archive");
+        fs::write(&original, b"unchanged")?;
+        let partial = resume::path(root.path(), 0);
+        fs::hard_link(&original, &partial)?;
+        assert!(resume::open(&partial).is_err());
+        assert_eq!(fs::read(original)?, b"unchanged");
+        Ok(())
     }
 
     #[test]
@@ -2506,6 +2689,63 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_small_file_groups_recheck_completed_files_on_retry() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let folder = source.path().join("batch");
+        fs::create_dir(&folder)?;
+        let mut bytes = Vec::new();
+        for i in 0..70u16 {
+            fs::write(folder.join(format!("file-{i:03}")), i.to_be_bytes())?;
+            bytes.extend(i.to_be_bytes());
+        }
+        let prepared = prepare(&[folder])?;
+        let to = tempfile::tempdir()?;
+        let manifest = &prepared.manifest;
+        // One full group, two verified files and half of the next file.
+        let mut interrupted = Exchange::new(&bytes[..133]);
+        assert!(receive(&mut interrupted, manifest, to.path(), |_, _| {}).is_err());
+        let saved = pending(to.path())?.pop().unwrap();
+        assert_eq!(saved.bytes, 132);
+        assert!(!to.path().join("batch").exists());
+        let stage = to.path().join(STAGING_DIRECTORY).join(saved.id);
+        fs::write(stage_item(&stage, 0).join("file-063"), b"xx")?;
+
+        let mut retry = Exchange::new(&[&bytes[126..128], &bytes[132..]].concat());
+        receive(&mut retry, manifest, to.path(), |_, _| {})?;
+        // Entry zero is the directory. Only the damaged and unfinished files
+        // should have been requested again.
+        assert_eq!(retry.requests(), [5, 64, 67, 68, 69, 70, PUBLISHED as u32]);
+        for i in 0..70u16 {
+            assert_eq!(
+                fs::read(to.path().join(format!("batch/file-{i:03}")))?,
+                i.to_be_bytes()
+            );
+        }
+        confirm_receipt(to.path(), manifest)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_replacement_cannot_inherit_a_verified_resume_prefix() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let partial = root.path().join("partial");
+        fs::write(&partial, b"valid")?;
+        let checkpoints = Checkpoints {
+            interval: 5,
+            digests: vec![hex_digest(digest::digest(&digest::SHA256, b"valid"))],
+        };
+        let prefix = checkpoints
+            .verify_saved(&partial, &mut [0; 5], || Ok(()))?
+            .unwrap();
+        let modified = fs::metadata(&partial)?.modified()?;
+        fs::rename(&partial, root.path().join("old"))?;
+        fs::write(&partial, b"other")?;
+        File::open(&partial)?.set_modified(modified)?;
+        assert!(prefix.require_unchanged(&fs::metadata(&partial)?).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_a_corrupt_checkpoint_and_reuses_the_valid_prefix() -> Result<()> {
         let source = tempfile::tempdir()?;
         let original = source.path().join("large.bin");
@@ -2561,7 +2801,7 @@ mod tests {
                 &mut transfer,
                 &prepared,
                 ResumeVerification::silent(false),
-                |_, _| {}
+                |_| {}
             )
             .is_err()
         );
@@ -2626,6 +2866,44 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("Checksum mismatch"), "{error:#}");
         assert!(!destination.path().join("example.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn valid_compression_does_not_replace_the_original_sha256_or_change_resume_id() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("data");
+        fs::write(&path, [5; 8192])?;
+        let mut prepared = prepare(&[path])?;
+        let id = prepared.manifest.id()?;
+        prepared.manifest.offer_compression();
+        assert!(prepared.manifest.deflate_1m);
+        assert_eq!(prepared.manifest.id()?, id);
+
+        // The block itself is valid but its expanded content differs from the offer.
+        let mut exchange = Exchange::default();
+        {
+            let mut sender =
+                payload::Sender::new(&mut exchange.incoming, vec![0; CHUNK], true, None);
+            sender.file(
+                &mut Cursor::new([6; 8192]),
+                8192,
+                false,
+                None,
+                &mut digest::Context::new(&digest::SHA256),
+                |_| Ok(()),
+            )?;
+            sender.wire.flush()?;
+        }
+        exchange.incoming.set_position(0);
+        assert!(exchange.incoming.get_ref().len() < 8192);
+        let to = tempfile::tempdir()?;
+        let error = receive(&mut exchange, &prepared.manifest, to.path(), |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("Checksum mismatch"), "{error:#}");
+        assert!(!to.path().join("data").exists());
+        let saved = pending(to.path())?;
+        assert_eq!(saved[0].id, id);
+        assert_eq!(saved[0].bytes, 0);
         Ok(())
     }
 

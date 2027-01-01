@@ -83,7 +83,11 @@ enum Action {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    if matches!(command, Action::Bench { .. } | Action::Pair { .. }) {
+        println!("{}", usb_direct_transfer::CABLE_GUIDANCE);
+    }
+    match command {
         Action::Doctor(args) => diagnose(args)?,
         Action::Bench { link, mib } => {
             let result = benchmark(
@@ -203,6 +207,7 @@ fn interactive(options: Options, to: &Path) -> Result<()> {
                 done,
                 total,
                 sampled_at: now,
+                ..
             }) => {
                 let (started, initial, latest) = measurement.get_or_insert((now, done, done));
                 *latest = done;
@@ -234,18 +239,27 @@ fn interactive(options: Options, to: &Path) -> Result<()> {
                         );
                         prompt = Prompt::Pairing;
                     }
-                    Event::Paired => {
-                        println!("Paired. Commands: send PATH..., pending, discard ID, quit");
+                    Event::Paired { peer_name } => {
+                        if let Some(name) = peer_name {
+                            println!("Paired with {name}.");
+                        } else {
+                            println!("Paired.");
+                        }
+                        println!("Commands: send PATH..., pending, discard ID, quit");
+                        println!(
+                            "Each send queues a separate transfer, even while another is running."
+                        );
                         prompt = Prompt::Ready;
                     }
                     Event::AwaitingApproval(true) => {
                         println!("Waiting for the other computer to approve…");
                     }
                     Event::AwaitingApproval(false) => {}
-                    Event::Incoming { names, bytes } => {
+                    Event::Sending { .. } => {}
+                    Event::Incoming { items, bytes } => {
                         println!("Incoming batch ({bytes} bytes):");
-                        for name in names {
-                            println!("  {name:?}");
+                        for item in items {
+                            println!("  {:?}", item.name);
                         }
                         println!("Type yes to save to {}, or no to decline.", to.display());
                         prompt = Prompt::Incoming;
@@ -266,6 +280,12 @@ fn interactive(options: Options, to: &Path) -> Result<()> {
                             println!(
                                 "Transfer rate: {:.1} MiB/s",
                                 goodput(end - initial, start.elapsed())
+                            );
+                        }
+                        if summary.reused_bytes > 0 {
+                            println!(
+                                "Reused {} verified bytes from existing files.",
+                                summary.reused_bytes
                             );
                         }
                         for name in summary.renamed {
@@ -322,10 +342,16 @@ fn interactive(options: Options, to: &Path) -> Result<()> {
                 let path = command.eq_ignore_ascii_case("yes").then(|| to.clone());
                 session.commands.send(Command::Approve(path))?;
             }
-            (Prompt::Ready, "send") => match split_paths(arguments) {
+            (Prompt::Ready | Prompt::Incoming, "send") => match split_paths(arguments) {
                 Ok(paths) => {
                     last_error = None;
+                    let items = paths.len();
                     session.commands.send(Command::Send(paths))?;
+                    let unit = if items == 1 { "item" } else { "items" };
+                    println!("Queued a transfer with {items} {unit}.");
+                    if matches!(prompt, Prompt::Incoming) {
+                        println!("Type yes or no for the incoming transfer.");
+                    }
                 }
                 Err(error) => eprintln!("{error}"),
             },

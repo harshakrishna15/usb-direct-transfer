@@ -20,14 +20,19 @@ name = "usb-ncm"
 path = "usb-ncm/src/main.rs"
 
 [features]
-gui = ["dep:eframe", "dep:indexmap", "dep:rfd", "dep:winit", "dep:x11rb"]
+gui = [
+    "dep:eframe", "dep:indexmap", "dep:rfd", "dep:winit", "dep:x11rb",
+    "dep:block2", "dep:futures-channel", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation",
+]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"], optional = true }
 filetime = "0.2"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 fs2 = "0.4"
+gethostname = "1"
 indexmap = { version = "2", optional = true }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
@@ -40,9 +45,24 @@ socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"], optional = true }
 x11rb = { version = "0.13", default-features = false, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# AppKit supports a combined file and directory sheet. rfd exposes separate modes.
+block2 = { version = "0.6", optional = true }
+futures-channel = { version = "0.3", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "block2", "NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow",
+], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSArray", "NSEnumerator", "NSString", "NSURL",
+], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
