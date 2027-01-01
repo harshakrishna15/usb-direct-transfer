@@ -2,6 +2,7 @@
 # USB file and folder transfers. Ubuntu supplies the scoped address and session.
 use strict;
 use warnings;
+use Cwd qw(abs_path);
 use Digest::SHA;
 use Encode qw(encode_utf8 decode FB_CROAK LEAVE_SRC);
 use Fcntl qw(:DEFAULT :mode O_NOFOLLOW);
@@ -117,6 +118,15 @@ sub scan {
         die "Cannot inspect $path: $!\n" unless @s;
         my $kind = S_ISDIR($s[2]) ? "D" : S_ISREG($s[2]) ? "F" : "";
         die "Symbolic link or special file is unsupported: $path\n" unless $kind;
+        if (!$parent) {
+            # Resolve ancestor aliases once. Never follow a selected link.
+            $path = abs_path($path) // die "Cannot resolve the selection: $!\n";
+            die "Cannot transfer private pairing data.\n"
+                if $path =~ m{/usb-direct-transfer/(?:data/)?pairing(?:/|\z)}i;
+        } elsif ($kind eq "D" && $path =~ m{/usb-direct-transfer/(?:data/)?pairing\z}i) {
+            warn "Skipped private pairing data.\n";
+            next;
+        }
         my $size = $kind eq "F" ? $s[7] : 0;
         die "File exceeds the ".($limit / GIB)." GiB limit: $path\n" if $size > $limit;
         my $base = basename($path);

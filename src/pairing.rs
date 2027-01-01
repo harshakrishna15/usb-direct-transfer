@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 use zeroize::Zeroize;
 
 pub(crate) type Fingerprint = [u8; 32];
@@ -55,6 +58,8 @@ pub struct PairingStore {
 }
 
 impl PairingStore {
+    pub const APP_ID: &'static str = "usb-direct-transfer";
+
     pub fn new(app_data: PathBuf) -> Self {
         Self {
             directory: app_data.join("pairing"),
@@ -63,6 +68,26 @@ impl PairingStore {
 
     fn path(&self) -> PathBuf {
         self.directory.join("computer.json")
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    // Also recognize the standard layout in a backup or another user's home.
+    // Windows places the app's files under an extra "data" directory.
+    pub(crate) fn is_private_directory(path: &Path, active: Option<&Path>) -> bool {
+        let named =
+            |p: &Path, name: &str| p.file_name().is_some_and(|s| s.eq_ignore_ascii_case(name));
+        if !named(path, "pairing") {
+            return false;
+        }
+        Some(path) == active
+            || path.parent().is_some_and(|parent| {
+                named(parent, Self::APP_ID)
+                    || (named(parent, "data")
+                        && parent.parent().is_some_and(|p| named(p, Self::APP_ID)))
+            })
     }
 
     #[cfg(unix)]

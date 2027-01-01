@@ -6,7 +6,7 @@ use crate::pairing::Identity;
 use serde::Deserialize;
 use std::fs;
 use std::net::TcpListener;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 #[test]
 fn queues_session_events_before_waking_the_ui() {
@@ -23,7 +23,7 @@ fn queues_session_events_before_waking_the_ui() {
 }
 
 struct Endpoint {
-    commands: Sender<Command>,
+    commands: CommandSender,
     events: Receiver<Event>,
     socket: TcpStream,
 }
@@ -84,11 +84,22 @@ fn endpoint_on(
     store: Option<(PairingStore, bool)>,
     link: (network::Transport, &'static str),
 ) -> Endpoint {
-    let (commands, requests) = mpsc::channel();
+    endpoint_with_notify(socket, client, to, store, link, || {})
+}
+
+fn endpoint_with_notify(
+    socket: TcpStream,
+    client: bool,
+    to: PathBuf,
+    store: Option<(PairingStore, bool)>,
+    link: (network::Transport, &'static str),
+    notify: impl Fn() + Send + 'static,
+) -> Endpoint {
+    let (commands, requests) = CommandSender::channel(store.as_ref().map(|(store, _)| store));
     let (send, events) = mpsc::channel();
     let updates = Updates {
         send,
-        notify: Arc::new(Mutex::new(|| {})),
+        notify: Arc::new(Mutex::new(notify)),
     };
     let worker_socket = socket.try_clone().unwrap();
     thread::spawn(move || {
@@ -1053,4 +1064,103 @@ fn encrypted_loopback_transfers_a_file_larger_than_four_gib() {
     let mut tail = [0; 7];
     output.read_exact(&mut tail).unwrap();
     assert_eq!(&tail, b"the end");
+}
+
+#[test]
+fn streaming_transfer_refuses_to_confirm_a_file_changed_after_verification() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let outgoing = root.join("album");
+    fs::create_dir(&outgoing)?;
+    fs::write(outgoing.join("a.txt"), "first")?;
+    fs::File::create(outgoing.join("b.bin"))?.set_len(MIN_PREVIEW_BYTES)?;
+    let target = root.join("output");
+    fs::create_dir(&target)?;
+    let base = target.join(".usb-direct-transfer");
+    let (client, server) = loopback();
+    let left = endpoint(client, true, root.to_owned());
+    // A progress notification runs synchronously on the receiver. The last
+    // sample for b.bin arrives after a.txt was flushed, before publication.
+    let right = endpoint_with_notify(
+        server,
+        false,
+        target.clone(),
+        None,
+        (network::Transport::Usb2, "test"),
+        move || {
+            for item in fs::read_dir(&base).into_iter().flatten().flatten() {
+                let path = item.path().join("0/a.txt");
+                if fs::read(&path).ok().as_deref() == Some(b"first") {
+                    fs::write(&path, b"WRONG").unwrap();
+                }
+            }
+        },
+    );
+    pair(&left, &right);
+    left.commands.send(Command::Send(vec![outgoing]))?;
+    right.approve_batch();
+    loop {
+        match right.events.recv_timeout(Duration::from_secs(10))? {
+            Event::Completed { .. } => bail!("Acknowledged a changed file"),
+            Event::Error(error) => {
+                assert!(
+                    error.to_string().contains("changed after verification"),
+                    "{error}"
+                );
+                break;
+            }
+            Event::Disconnected => bail!("Disconnected without a verification error"),
+            _ => {}
+        }
+    }
+    assert!(!target.join("album").exists());
+    assert_eq!(transfer::pending(&target)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_replaced_queued_file_never_reaches_approval_and_can_be_reselected() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path();
+    let front = base.join("first.txt");
+    let later = base.join("next.txt");
+    fs::write(&front, b"first")?;
+    fs::write(&later, b"original")?;
+    let (left, right) = connected(base);
+    pair(&left, &right);
+    left.commands.send(Command::Send(vec![front]))?;
+    right.next(|event| matches!(event, Event::Incoming { .. }).then_some(()));
+    left.next(|event| matches!(event, Event::AwaitingApproval(true)).then_some(()));
+    left.commands.send(Command::Send(vec![later.clone()]))?;
+    let replacement = base.join("replacement");
+    fs::write(&replacement, b"replaced")?;
+    fs::File::open(&replacement)?.set_modified(later.metadata()?.modified()?)?;
+    fs::rename(&replacement, &later)?;
+    right
+        .commands
+        .send(Command::Approve(Some(PathBuf::new())))?;
+    for peer in [&left, &right] {
+        peer.next(|e| matches!(e, Event::Completed { .. }).then_some(()));
+    }
+    loop {
+        match left.events.recv_timeout(Duration::from_secs(5))? {
+            Event::Error(SessionError::SelectionChanged(path)) => {
+                assert_eq!(path, later);
+                break;
+            }
+            Event::AwaitingApproval(true) => bail!("Offered the replacement file"),
+            Event::Error(error) => return Err(error.into()),
+            Event::Disconnected => bail!("A changed selection closed the connection"),
+            _ => {}
+        }
+    }
+    let saved = base.join("right-output/next.txt");
+    assert!(!saved.exists());
+    left.commands.send(Command::Send(vec![later]))?;
+    right.approve_batch();
+    for peer in [&left, &right] {
+        peer.next(|e| matches!(e, Event::Completed { .. }).then_some(()));
+    }
+    assert_eq!(fs::read(saved)?, b"replaced");
+    Ok(())
 }

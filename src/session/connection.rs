@@ -347,7 +347,7 @@ enum Consent {
 
 fn confirm(
     stream: &mut impl ReadWrite,
-    requests: &mpsc::Receiver<Command>,
+    requests: &mpsc::Receiver<super::Request>,
     updates: &Updates,
     can_remember: bool,
 ) -> Result<Consent> {
@@ -400,7 +400,7 @@ fn both(stream: &mut impl ReadWrite, local: bool) -> Result<bool> {
 pub(super) fn authorize(
     channel: &mut Channel,
     device: Option<(&PairingStore, Identity)>,
-    requests: &mpsc::Receiver<Command>,
+    requests: &mpsc::Receiver<super::Request>,
     updates: &Updates,
     cancelled: &AtomicBool,
 ) -> Result<bool> {

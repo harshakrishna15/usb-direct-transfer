@@ -14,8 +14,10 @@ pub use network::{
 };
 pub use pairing::PairingStore;
 pub use session::{
-    Command, Event, PreparationProgress, Session, start, start_desktop, start_with_notify,
+    Command, CommandSender, Event, PreparationProgress, Session, start, start_desktop,
+    start_with_notify,
 };
 pub use transfer::{
-    FileProgress, ItemSize, Pending, Summary, TransferItem, discard, display_path, pending,
+    FileProgress, ItemSize, Pending, SelectedSource, SourceInspector, Summary, TransferItem,
+    discard, display_path, pending,
 };

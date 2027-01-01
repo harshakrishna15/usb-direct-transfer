@@ -32,8 +32,8 @@ impl Window {
             panic!("Expected a send for {expected:?}");
         };
         assert_eq!(
-            paths,
-            expected.iter().map(PathBuf::from).collect::<Vec<_>>()
+            paths.iter().map(SelectedSource::path).collect::<Vec<_>>(),
+            expected.iter().map(Path::new).collect::<Vec<_>>()
         );
         // Repainting during scanning, approval or copying cannot submit twice.
         assert!(self.app.next_send().is_none());
@@ -315,6 +315,48 @@ fn failed_batches_stay_at_the_front_and_reconnection_requires_a_new_start() {
     window.click("Remove new");
     window.click("Start queue");
     window.expect_send(&["second"]);
+}
+
+#[test]
+fn dispatch_keeps_the_snapshot_from_when_the_item_entered_the_queue() {
+    let mut window = Window::new();
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("queued.txt");
+    std::fs::write(&file, b"old").unwrap();
+    window.app.add_paths(vec![file.clone()], SourceKind::File);
+    window.app.enqueue_selection();
+    std::fs::write(&file, b"new copy").unwrap();
+    window.app.pairing = Pairing::Paired;
+    window.app.send_selection();
+    let Some(Command::Send(batch)) = window.app.next_send() else {
+        panic!("Expected the queued selection");
+    };
+    assert_eq!(batch[0].preview(None, || false).unwrap(), ItemSize::File(3));
+    assert_eq!(ItemSize::read(&file, || false).unwrap(), ItemSize::File(8));
+}
+
+#[test]
+fn a_change_pauses_the_queue_and_explains_how_to_reselect() {
+    let mut window = Window::new();
+    window.app.pairing = Pairing::Paired;
+    for name in ["first.txt", "next.txt"] {
+        window.app.add_paths(vec![name.into()], SourceKind::File);
+        window.click("Add to queue");
+    }
+    window.click("Start queue");
+    window.expect_send(&["first.txt"]);
+    window
+        .app
+        .session_error(SessionError::SelectionChanged("first.txt".into()));
+    assert!(window.app.next_send().is_none());
+    let tree = window.draw(vec![]);
+    visible(
+        &tree,
+        "Queue paused. Remove and re-add “first.txt” because it changed.",
+    );
+    window.click("Remove first.txt");
+    window.click("Start queue");
+    window.expect_send(&["next.txt"]);
 }
 
 #[test]
@@ -1258,8 +1300,8 @@ fn transfer_details_respect_manual_resizes_and_reset_for_each_transfer() {
 fn selection_lists_per_folder_and_combined_sizes_as_previews_arrive() {
     let mut window = Window::new();
     window.size = DEFAULT_SIZE;
-    let first = Arc::new(OnceLock::new());
-    let second = Arc::new(OnceLock::new());
+    let first = Arc::new(SelectionPreview::default());
+    let second = Arc::new(SelectionPreview::default());
     for (name, slot) in [("/one/Trip", &first), ("/two/Photos", &second)] {
         window.app.queued.insert(
             name.into(),
@@ -1272,12 +1314,14 @@ fn selection_lists_per_folder_and_combined_sizes_as_previews_arrive() {
     }
     visible(&window.draw(vec![]), "Calculating…");
     first
+        .size
         .set(Some(ItemSize::Folder {
             files: 2,
             bytes: 3 << 20,
         }))
         .unwrap();
     second
+        .size
         .set(Some(ItemSize::Folder {
             files: 5,
             bytes: 4 << 20,

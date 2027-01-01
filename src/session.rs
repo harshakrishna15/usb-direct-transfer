@@ -1,5 +1,5 @@
 use crate::{
-    SessionError, network,
+    SelectedSource, SessionError, network,
     pairing::PairingStore,
     stream::{ReadWrite, read_array},
     transfer,
@@ -29,14 +29,68 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const OFFER_HEARTBEAT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
-pub enum Command {
+pub enum Command<T = PathBuf> {
     Confirm(bool),
     ConfirmAndRemember,
     /// Submit one batch. Sends in a paired session are offered in submission
     /// order, with a separate approval and receipt for each batch.
-    Send(Vec<PathBuf>),
+    Send(Vec<T>),
     Approve(Option<PathBuf>),
     Disconnect,
+}
+
+impl<T> Command<T> {
+    fn map_sources<U>(self, map: impl FnMut(T) -> U) -> Command<U> {
+        match self {
+            Self::Confirm(value) => Command::Confirm(value),
+            Self::ConfirmAndRemember => Command::ConfirmAndRemember,
+            Self::Send(items) => Command::Send(items.into_iter().map(map).collect()),
+            Self::Approve(to) => Command::Approve(to),
+            Self::Disconnect => Command::Disconnect,
+        }
+    }
+}
+
+type Request = Command<SelectedSource>;
+
+/// Capture a send before it can wait behind another batch or an approval.
+/// Only metadata enters the queue. File reads stay on the transfer workers.
+#[derive(Clone)]
+pub struct CommandSender {
+    sender: mpsc::Sender<Request>,
+    store: Option<PairingStore>,
+}
+
+impl CommandSender {
+    fn channel(store: Option<&PairingStore>) -> (Self, mpsc::Receiver<Request>) {
+        let (sender, receiver) = mpsc::channel();
+        (
+            Self {
+                sender,
+                store: store.cloned(),
+            },
+            receiver,
+        )
+    }
+
+    pub fn send(&self, command: Command) -> Result<(), mpsc::SendError<Command>> {
+        let command = command.map_sources(SelectedSource::new);
+        if let Command::Send(items) = &command {
+            for item in items {
+                item.capture_folder(self.store.as_ref());
+            }
+        }
+        self.send_selected(command)
+            .map_err(|error| mpsc::SendError(error.0.map_sources(|item| item.path().to_path_buf())))
+    }
+
+    /// The desktop already captured the items while building its previews.
+    pub fn send_selected(
+        &self,
+        command: Command<SelectedSource>,
+    ) -> Result<(), mpsc::SendError<Command<SelectedSource>>> {
+        self.sender.send(command)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,7 +175,7 @@ impl ConnectionControl {
 }
 
 pub struct Session {
-    pub commands: mpsc::Sender<Command>,
+    pub commands: CommandSender,
     pub events: mpsc::Receiver<Event>,
     control: Arc<ConnectionControl>,
 }
@@ -162,7 +216,7 @@ pub fn start_desktop(
     store: Option<PairingStore>,
     notify: impl Fn() + Send + 'static,
 ) -> Session {
-    let (commands, requests) = mpsc::channel();
+    let (commands, requests) = CommandSender::channel(store.as_ref());
     let (send, events) = mpsc::channel();
     let updates = Updates {
         send,
@@ -484,7 +538,7 @@ fn incoming(
     stream: &mut impl ReadWrite,
     offer: IncomingOffer,
     destination: &Path,
-    requests: &mpsc::Receiver<Command>,
+    requests: &mpsc::Receiver<Request>,
     updates: &Updates,
     preparation: &mut Preparation,
     cancelled: &AtomicBool,
@@ -713,7 +767,8 @@ fn receive_preparation<T>(ready: &mpsc::Receiver<Result<T>>, wait: Duration) -> 
 
 #[derive(Default)]
 struct Preparation {
-    waiting: VecDeque<Vec<PathBuf>>,
+    waiting: VecDeque<Vec<SelectedSource>>,
+    store: Option<PairingStore>,
     pending: Option<mpsc::Receiver<Result<OutgoingOffer>>>,
     cancelled: Arc<AtomicBool>,
     protocol: Protocol,
@@ -722,18 +777,17 @@ struct Preparation {
 }
 
 impl Preparation {
-    fn queue(&mut self, paths: Vec<PathBuf>, updates: &Updates) {
+    fn queue(&mut self, paths: Vec<SelectedSource>, updates: &Updates) {
         self.waiting.push_back(paths);
         self.start_next(updates);
     }
 
     fn start_next(&mut self, updates: &Updates) {
-        // Keep only paths for later batches. A slow scan or an incoming
-        // approval prompt must not discard subsequent send commands.
+        // Keep the original selections until each batch gets its turn.
         if self.pending.is_some() {
             return;
         }
-        let Some(paths) = self.waiting.pop_front() else {
+        let Some(selection) = self.waiting.pop_front() else {
             return;
         };
         let (ready, prepared) = mpsc::channel();
@@ -742,6 +796,7 @@ impl Preparation {
         let protocol = self.protocol;
         let usb_transport = self.usb_transport;
         let share_locations = self.share_locations;
+        let store = self.store.clone();
         self.pending = Some(prepared);
         emit(updates, Event::Status("Preparing files…".into()));
         let updates = updates.clone();
@@ -749,11 +804,16 @@ impl Preparation {
             let mut report = preparation_progress(&updates, false);
             let mut deferred = None;
             let offer = (|| {
-                let mut batch = transfer::scan_batch(&paths, &cancelled, |files, bytes| {
-                    report(PreparationProgress::Scanning { files, bytes });
-                })?;
+                let mut batch = transfer::scan_selected(
+                    &selection,
+                    store.as_ref(),
+                    &cancelled,
+                    |files, bytes| {
+                        report(PreparationProgress::Scanning { files, bytes });
+                    },
+                )?;
                 if protocol.streaming() && batch.bytes >= MIN_PREVIEW_BYTES {
-                    batch.enable_streaming(&paths)?;
+                    batch.enable_streaming(&selection)?;
                 } else {
                     if protocol == Protocol::Preview && batch.bytes >= MIN_PREVIEW_BYTES {
                         let preview = batch.preview();
@@ -827,7 +887,7 @@ fn run(
     (tcp, client): (TcpStream, bool),
     (mut transport, interface): (network::Transport, &str),
     destination: &Path,
-    requests: &mpsc::Receiver<Command>,
+    requests: &mpsc::Receiver<Request>,
     updates: &Updates,
     cancelled: &AtomicBool,
     pairing: Option<(&PairingStore, bool)>,
@@ -875,6 +935,7 @@ fn run(
     let mut offer_turn = client;
     let mut preparation = Preparation {
         waiting: VecDeque::new(),
+        store: pairing.map(|(store, _)| store.clone()),
         pending: None,
         cancelled: Arc::new(AtomicBool::new(false)),
         protocol,

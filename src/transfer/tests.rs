@@ -1,6 +1,12 @@
-use super::receiver::{initialize_stage, publish_group, stage_item, staging_base, write_state};
+use super::journal::{initialize_stage, stage_item, write_state};
+use super::publication::publish_group;
+use super::receiver::staging_base;
 use super::*;
 use std::io::Cursor;
+
+mod integrity;
+mod recovery;
+mod selection;
 
 fn prepare(paths: &[PathBuf]) -> Result<Prepared> {
     super::prepare(paths, &AtomicBool::new(false))

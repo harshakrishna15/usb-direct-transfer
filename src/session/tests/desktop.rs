@@ -50,6 +50,43 @@ fn new_direct_desktops_pair_without_prompts_and_keep_transfers_opt_in() -> Resul
 }
 
 #[test]
+fn a_custom_pairing_directory_is_excluded_from_the_offer_and_transfer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    let folder = base.join("work");
+    let app_data = folder.join("custom data");
+    let a = PairingStore::new(app_data.clone());
+    let b = PairingStore::new(base.join("b"));
+    let (left, right) = cable(base, &a, &b, [true, true]);
+    known(&left);
+    known(&right);
+    assert!(a.remembered()?);
+    fs::write(folder.join("notes"), b"send this")?;
+    let source = SelectedSource::new(folder.clone());
+    assert_eq!(
+        source.preview(Some(&a), || false)?,
+        crate::ItemSize::Folder { files: 1, bytes: 9 }
+    );
+    left.commands.send_selected(Command::Send(vec![source]))?;
+    let bytes = right.next(|e| match e {
+        Event::Incoming { bytes, .. } => Some(bytes),
+        _ => None,
+    });
+    assert_eq!(bytes, 9);
+    right
+        .commands
+        .send(Command::Approve(Some(PathBuf::new())))?;
+    for peer in [&left, &right] {
+        peer.next(|e| matches!(e, Event::Completed { .. }).then_some(()));
+    }
+    let output = base.join("received/work");
+    assert_eq!(fs::read(output.join("notes"))?, b"send this");
+    assert!(!output.join("custom data/pairing").exists());
+    assert!(a.remembered()?);
+    Ok(())
+}
+
+#[test]
 fn desktop_routes_and_folder_sizes_match_the_approved_transfer() -> Result<()> {
     use crate::ItemSize;
     let tmp = tempfile::tempdir()?;

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use indexmap::IndexMap;
 use usb_direct_transfer::{
-    Command, ConnectionMonitor, ConnectionReport, Event, FileProgress, ItemSize, LinkStatus,
-    Options, PairingStore, Pending, PreparationProgress, Session, SessionError, Summary,
-    TransferItem, Transport, discard, pending, probe_peer, start_desktop,
+    ConnectionMonitor, ConnectionReport, Event, FileProgress, ItemSize, LinkStatus, Options,
+    PairingStore, Pending, PreparationProgress, SelectedSource, Session, SessionError,
+    SourceInspector, Summary, TransferItem, Transport, discard, pending, probe_peer, start_desktop,
 };
 
 #[path = "usb-transfer-gui/appearance.rs"]
@@ -38,8 +38,10 @@ mod view;
 use picker::{NativePicker, Pick, Selection, SourceKind};
 use queue::{Batch, SendQueue};
 
+type Command = usb_direct_transfer::Command<SelectedSource>;
+
 const TITLE: &str = "USB Direct Transfer";
-const APP_ID: &str = "usb-direct-transfer";
+const APP_ID: &str = PairingStore::APP_ID;
 const OTHER_COMPUTER: &str = if cfg!(target_os = "linux") {
     "Mac"
 } else if cfg!(target_os = "macos") {
@@ -176,8 +178,23 @@ struct TransferInfo {
 /// Each selection owns its preview. Dropping it also cancels a folder scan.
 struct QueuedItem {
     kind: SourceKind,
-    preview: Arc<OnceLock<Option<ItemSize>>>,
+    preview: Arc<SelectionPreview>,
     show_parent: bool,
+}
+
+#[derive(Default)]
+struct SelectionPreview {
+    source: OnceLock<SelectedSource>,
+    size: OnceLock<Option<ItemSize>>,
+}
+
+impl SelectionPreview {
+    // The preview worker normally captures this. An immediate click on
+    // Queue pins any remaining top-level items before the batch can wait.
+    fn source(&self, path: &Path) -> &SelectedSource {
+        self.source
+            .get_or_init(|| SelectedSource::new(path.to_owned()))
+    }
 }
 
 struct Progress {
@@ -583,7 +600,7 @@ impl Desktop {
                 }
                 continue;
             }
-            let preview = Arc::new(OnceLock::new());
+            let preview = Arc::new(SelectionPreview::default());
             previews.push((path.clone(), Arc::downgrade(&preview)));
             self.queued.insert(
                 path,
@@ -603,15 +620,19 @@ impl Desktop {
         }
         if !previews.is_empty() {
             let repaint = self.repaint.clone();
+            let store = self.store.clone();
             thread::spawn(move || {
+                let mut inspector = SourceInspector::new(store.as_ref()).ok();
                 for (i, (path, slot)) in previews.into_iter().enumerate() {
                     // A removed and re-added path gets an independent preview.
-                    if slot.strong_count() == 0 {
+                    let Some(source) = slot.upgrade().map(|p| p.source(&path).clone()) else {
                         continue;
-                    }
-                    let preview = ItemSize::read(&path, || slot.strong_count() == 0).ok();
+                    };
+                    let preview = inspector.as_mut().and_then(|inspector| {
+                        inspector.preview(&source, || slot.strong_count() == 0).ok()
+                    });
                     if let Some(slot) = slot.upgrade() {
-                        let _ = slot.set(preview);
+                        let _ = slot.size.set(preview);
                         if i % 64 == 0 || matches!(preview, Some(ItemSize::Folder { .. })) {
                             repaint.wake_by_ref();
                         }
@@ -653,7 +674,7 @@ impl Desktop {
         let sent = self
             .session
             .as_ref()
-            .is_some_and(|session| session.commands.send(command).is_ok());
+            .is_some_and(|session| session.commands.send_selected(command).is_ok());
         if !sent {
             self.error = Some(SessionError::Other(
                 "The session ended. Reconnect to continue.".into(),

@@ -1,9 +1,12 @@
 mod delta;
 mod items;
+mod journal;
 mod names;
 mod payload;
+mod publication;
 mod receiver;
 mod resume;
+mod selection;
 mod source;
 mod staging_batch;
 mod streaming;
@@ -19,11 +22,12 @@ pub(crate) use receiver::{Destination, confirm_receipt, receive};
 pub use receiver::{discard, pending};
 use resume::Checkpoints;
 use ring::digest;
+pub use selection::{SelectedSource, SourceInspector};
 use serde::{Deserialize, Serialize};
 use source::Source;
-pub(crate) use source::scan_batch;
+pub(crate) use source::scan_selected;
 #[cfg(test)]
-pub(crate) use source::{prepare, prepare_with_preview};
+pub(crate) use source::{prepare, prepare_with_preview, scan_batch};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -100,6 +104,10 @@ impl Modified {
             path,
             FileTime::from_unix_time(self.seconds, self.nanoseconds),
         )
+    }
+
+    fn apply_file(self, file: &File) -> io::Result<()> {
+        file.set_modified(FileTime::from_unix_time(self.seconds, self.nanoseconds).into())
     }
 }
 
@@ -209,9 +217,25 @@ impl FileStamp {
             identity: FileIdentity::from(metadata),
         }
     }
+
+    // A rename can change Unix ctime, even when the file data is unchanged.
+    // Only relax that comparison across a rename we performed ourselves.
+    fn after_rename(self, previous: Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.bytes == previous.bytes
+                && self.modified == previous.modified
+                && self.identity.device == previous.identity.device
+                && self.identity.inode == previous.identity.inode
+        }
+        #[cfg(not(unix))]
+        {
+            self == previous
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 struct FileIdentity {
     #[cfg(unix)]
     device: u64,
@@ -650,16 +674,22 @@ fn matches_file(
     sha256: &str,
     buffer: &mut [u8],
     mut tick: impl FnMut() -> Result<()>,
-) -> Result<bool> {
+) -> Result<Option<File>> {
     if !path_exists(path)? {
-        return Ok(false);
+        return Ok(None);
     }
     let mut file = open_regular(path)?;
-    if file.metadata()?.len() != bytes {
-        return Ok(false);
+    let before = FileStamp::of(&file.metadata()?);
+    if before.bytes != bytes {
+        return Ok(None);
     }
     let actual_digest = copy_exact(&mut file, &mut io::sink(), bytes, buffer, |_| tick())?;
-    Ok(actual_digest == sha256 && file.metadata()?.len() == bytes)
+    ensure!(
+        before == FileStamp::of(&file.metadata()?),
+        "Saved file changed during verification: {}",
+        display_path(path)
+    );
+    Ok((actual_digest == sha256).then_some(file))
 }
 
 fn preparing_pulse(

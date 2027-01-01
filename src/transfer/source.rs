@@ -1,8 +1,10 @@
 //! Scan the selection, retain source identities and prepare streaming or prehashed offers.
 use super::{
-    CHUNK, Checkpoints, Entry, FileStamp, Kind, MAX_DEPTH, MAX_ENTRIES, Manifest, Modified,
-    OfferPreview, Prepared, Root, copy_hashed, describe, display_name, display_path, hex_digest,
-    is_link, is_regular, names::raw_wire_path, open_regular, receiver::is_staging, resume,
+    CHUNK, Checkpoints, Entry, FileStamp, Kind, MAX_ENTRIES, Manifest, OfferPreview, Prepared,
+    Root, copy_hashed, describe, display_name, display_path, hex_digest, is_regular,
+    names::raw_wire_path,
+    open_regular, resume,
+    selection::{Node, SelectedSource, SourceInspector},
     validate_component,
 };
 use anyhow::{Context, Result, ensure};
@@ -50,6 +52,54 @@ struct SourceScan {
     bytes: u64,
 }
 
+impl SourceScan {
+    fn push(
+        &mut self,
+        root: &mut Root,
+        path: &Path,
+        relative: &[String],
+        node: Node,
+        scanned: &mut impl FnMut(usize, u64),
+    ) -> Result<()> {
+        match node {
+            Node::Skipped(reason) => self.skipped.push(format!(
+                "{} ({reason})",
+                raw_wire_path(&root.name, relative)
+            )),
+            Node::Directory(modified) => {
+                root.entries.push(Entry {
+                    relative: relative.to_vec(),
+                    kind: Kind::Directory,
+                    modified,
+                });
+                self.files.push(None);
+            }
+            Node::File(stamp) => {
+                self.bytes = self
+                    .bytes
+                    .checked_add(stamp.bytes)
+                    .context("Transfer size overflow")?;
+                root.entries.push(Entry {
+                    relative: relative.to_vec(),
+                    kind: Kind::File {
+                        bytes: stamp.bytes,
+                        sha256: String::new(),
+                    },
+                    modified: stamp.modified,
+                });
+                self.files.push(Some(Source {
+                    path: path.to_path_buf(),
+                    stamp,
+                    checkpoint_states: Vec::new(),
+                }));
+                self.file_count += 1;
+                scanned(self.file_count, self.bytes);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Prepared {
     pub(crate) fn preview(&self) -> OfferPreview {
         OfferPreview {
@@ -63,7 +113,7 @@ impl Prepared {
         }
     }
 
-    pub(crate) fn enable_streaming(&mut self, paths: &[PathBuf]) -> Result<()> {
+    pub(crate) fn enable_streaming(&mut self, paths: &[impl AsRef<Path>]) -> Result<()> {
         // Scope saved data to the same selection, even when another folder
         // contains items with identical names, sizes and modification times.
         let mut hash = digest::Context::new(&digest::SHA256);
@@ -112,11 +162,23 @@ pub(crate) fn prepare_with_preview(
     Ok(batch)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_batch(
     paths: &[PathBuf],
     cancelled: &AtomicBool,
+    scanned: impl FnMut(usize, u64),
+) -> Result<Prepared> {
+    let selection: Vec<_> = paths.iter().cloned().map(SelectedSource::new).collect();
+    scan_selected(&selection, None, cancelled, scanned)
+}
+
+pub(crate) fn scan_selected(
+    selection: &[SelectedSource],
+    store: Option<&crate::PairingStore>,
+    cancelled: &AtomicBool,
     mut scanned: impl FnMut(usize, u64),
 ) -> Result<Prepared> {
+    let mut inspector = SourceInspector::new(store)?;
     let mut manifest = Manifest {
         roots: Vec::new(),
         skipped: Vec::new(),
@@ -129,20 +191,12 @@ pub(crate) fn scan_batch(
     let mut parents = Vec::new();
     let mut sources = SourceScan::default();
     scanned(0, 0);
-    for path in paths {
+    for selected in selection {
+        let path = selected.path();
         ensure!(
             !cancelled.load(Ordering::Relaxed),
             "Transfer preparation canceled"
         );
-        // stat follows a final directory symlink spelled with a trailing slash.
-        let normalized: PathBuf = path.components().collect();
-        let canonical;
-        let path = if normalized.file_name().is_some() {
-            normalized.as_path()
-        } else {
-            canonical = path.canonicalize()?;
-            &canonical
-        };
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -157,18 +211,24 @@ pub(crate) fn scan_batch(
             entries: Vec::new(),
         };
         validate_component(name)?;
-        scan(
-            path,
-            Vec::new(),
-            &mut root,
-            &mut sources,
-            cancelled,
-            &mut scanned,
-        )
-        .map_err(|error| crate::SessionError::Unreadable {
-            path: path.to_owned(),
-            cause: format!("{error:#}"),
-        })?;
+        selected
+            .scan(
+                &mut inspector,
+                MAX_ENTRIES - sources.files.len() - sources.skipped.len(),
+                || cancelled.load(Ordering::Relaxed),
+                |path, relative, node| sources.push(&mut root, path, relative, node, &mut scanned),
+            )
+            .map_err(|error| {
+                if error.is::<crate::SessionError>() {
+                    error
+                } else {
+                    crate::SessionError::Unreadable {
+                        path: path.to_owned(),
+                        cause: format!("{error:#}"),
+                    }
+                    .into()
+                }
+            })?;
         if !root.entries.is_empty() {
             parents.push(path.parent().unwrap_or(Path::new("")).to_owned());
             manifest.roots.push(root);
@@ -250,109 +310,6 @@ impl Prepared {
         describe(manifest)?;
         Ok(())
     }
-}
-
-fn scan(
-    path: &Path,
-    relative: Vec<String>,
-    root: &mut Root,
-    sources: &mut SourceScan,
-    cancelled: &AtomicBool,
-    scanned: &mut impl FnMut(usize, u64),
-) -> Result<()> {
-    ensure!(
-        !cancelled.load(Ordering::Relaxed),
-        "Transfer preparation canceled"
-    );
-    ensure!(relative.len() <= MAX_DEPTH, "Folder is nested too deeply");
-    ensure!(
-        sources.files.len() + sources.skipped.len() < MAX_ENTRIES,
-        "Too many items"
-    );
-    let metadata = fs::symlink_metadata(path)?;
-    let modified = Modified::from(&metadata);
-    if is_link(&metadata) {
-        sources
-            .skipped
-            .push(format!("{} (link)", raw_wire_path(&root.name, &relative)));
-    } else if metadata.is_dir() {
-        if is_staging(path) {
-            sources.skipped.push(format!(
-                "{} (transfer staging data)",
-                raw_wire_path(&root.name, &relative)
-            ));
-            return Ok(());
-        }
-        root.entries.push(Entry {
-            relative: relative.clone(),
-            kind: Kind::Directory,
-            modified,
-        });
-        sources.files.push(None);
-        let available = MAX_ENTRIES - sources.files.len() - sources.skipped.len();
-        let mut children = Vec::new();
-        for child in fs::read_dir(path)? {
-            ensure!(children.len() < available, "Too many items");
-            ensure!(
-                !cancelled.load(Ordering::Relaxed),
-                "Transfer preparation canceled"
-            );
-            children.push(child?);
-        }
-        children.sort_by_cached_key(fs::DirEntry::file_name);
-        for child in children {
-            let name = child.file_name();
-            let Some(name) = name.to_str() else {
-                ensure!(
-                    sources.files.len() + sources.skipped.len() < MAX_ENTRIES,
-                    "Too many items"
-                );
-                sources.skipped.push(format!(
-                    "{}/{} (filename is not UTF-8)",
-                    raw_wire_path(&root.name, &relative),
-                    name.to_string_lossy()
-                ));
-                continue;
-            };
-            let mut child_relative = relative.clone();
-            child_relative.push(name.to_string());
-            scan(
-                &child.path(),
-                child_relative,
-                root,
-                sources,
-                cancelled,
-                scanned,
-            )?;
-        }
-    } else if metadata.is_file() {
-        let bytes = metadata.len();
-        sources.bytes = sources
-            .bytes
-            .checked_add(bytes)
-            .context("Transfer size overflow")?;
-        root.entries.push(Entry {
-            relative,
-            kind: Kind::File {
-                bytes,
-                sha256: String::new(),
-            },
-            modified,
-        });
-        sources.files.push(Some(Source {
-            path: path.to_path_buf(),
-            stamp: FileStamp::of(&metadata),
-            checkpoint_states: Vec::new(),
-        }));
-        sources.file_count += 1;
-        scanned(sources.file_count, sources.bytes);
-    } else {
-        sources.skipped.push(format!(
-            "{} (special file)",
-            raw_wire_path(&root.name, &relative)
-        ));
-    }
-    Ok(())
 }
 
 fn hash_source(

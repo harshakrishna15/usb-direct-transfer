@@ -124,6 +124,8 @@ The script streams data in chunks and checks the SHA-256 as it goes. The size li
 
 Both computers read the sources without modifying them. An incoming batch stays in a private staging directory until it is complete. If a later file fails, earlier files in that batch are discarded too. A verified batch is published together in a new directory.
 
+The Ubuntu and Mac scripts skip the desktop app’s private `usb-direct-transfer/pairing` folder when copying a larger folder. Selecting the pairing folder or a file inside it directly stops the transfer.
+
 1. If a terminal is still waiting, press Ctrl+C. The Ubuntu helper releases its USB handles and [temporary TAP adapter](https://docs.kernel.org/networking/tuntap.html) on exit. The Mac listener also has a timeout.
 2. Check the destination. A complete copy may already be there if the cable came out while the confirmation was traveling back. A successful first leg of a round trip remains saved on the Mac even if the return fails.
 3. Reconnect, run `./scripts/usb-link.sh`, then run the transfer command again and paste the **new** block on the Mac. Each attempt uses a different identifier. An interrupted transfer restarts from the beginning. There is no automatic retry of the file over Wi-Fi.

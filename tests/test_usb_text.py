@@ -77,6 +77,27 @@ class CopyTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
 
+    def test_folder_selection_excludes_only_the_desktop_pairing_store(self):
+        home = self.folder / "fake-home"
+        settings = home / ".local/share/usb-direct-transfer/pairing"
+        settings.mkdir(parents=True, mode=0o700)
+        marker = settings / "computer.json"
+        marker.write_text("dummy marker only")
+        marker.chmod(0o600)
+        notes = home / "notes.txt"
+        notes.write_text("send me")
+        ordinary = home / "pairing/computer.json"
+        ordinary.parent.mkdir()
+        ordinary.write_text("ordinary file")
+        files = [entry.path for entry in usb.prepare_sources([home]).entries
+                 if entry.kind == b"F"]
+        self.assertCountEqual(files, [notes, ordinary])
+        alias = self.folder / "alias"
+        alias.symlink_to(settings)
+        for choice in (settings, marker, alias / marker.name):
+            with self.assertRaisesRegex(ValueError, "private pairing"):
+                usb.prepare_sources([choice])
+
     def source(self, data):
         path = self.folder / "source.txt"
         path.write_bytes(data)
@@ -538,6 +559,24 @@ ifconfig() {
 
     def test_mixed_selection_both_ways(self):
         self.verify_batch("roundtrip")
+
+    def test_mac_omits_pairing_data_and_rejects_direct_selection(self):
+        folder = self.folder / "backup"
+        settings = folder / "Library/Application Support/usb-direct-transfer/pairing"
+        settings.mkdir(parents=True)
+        marker = settings / "computer.json"
+        marker.write_text("dummy marker")
+        (folder / "computer.json").write_text("ordinary")
+        saved = self.batch("receive", [folder])
+        self.assertFalse((saved / settings.relative_to(self.folder)).exists())
+        self.assertEqual((saved / "backup/computer.json").read_text(), "ordinary")
+        alias = self.folder / "alias"
+        alias.symlink_to(settings)
+        for choice in (settings, marker, alias / marker.name):
+            with self.mac("receive", choices=[choice]) as proc:
+                output, _ = proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0, output)
+                self.assertIn("private pairing", output)
 
     def test_receive_mixed_selection(self):
         self.verify_batch("receive")

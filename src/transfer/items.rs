@@ -1,11 +1,11 @@
 //! Metadata for the desktop's selection, approval and transfer rows.
 use super::{
-    Destination, Kind, MAX_DEPTH, MAX_ENTRIES, Manifest, Prepared, Root, display_name,
-    display_path, is_directory, is_regular, receiver::is_staging,
+    Destination, Kind, Manifest, Prepared, Root, SelectedSource, display_name, display_path,
 };
-use anyhow::{Result, ensure};
-use std::{fs, path::Path};
-
+use anyhow::Result;
+#[cfg(test)]
+use std::fs;
+use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemSize {
     File(u64),
@@ -22,42 +22,7 @@ impl ItemSize {
     /// Metadata only. Never open file contents, follow links or descend into
     /// our transfer staging data. Fail a preview rather than show a partial sum.
     pub fn read(path: &Path, canceled: impl Fn() -> bool) -> Result<Self> {
-        let normalized = path.components().collect::<std::path::PathBuf>();
-        let metadata = fs::symlink_metadata(&normalized)?;
-        if is_regular(&metadata) {
-            return Ok(Self::File(metadata.len()));
-        }
-        ensure!(
-            is_directory(&metadata) && !is_staging(&normalized),
-            "Unavailable item"
-        );
-        let mut pending = vec![(normalized, 0)];
-        let (mut entries, mut files, mut bytes) = (1, 0, 0u64);
-        while let Some((directory, depth)) = pending.pop() {
-            ensure!(!canceled(), "Preview canceled");
-            for entry in fs::read_dir(directory)? {
-                ensure!(!canceled(), "Preview canceled");
-                entries += 1;
-                ensure!(
-                    entries <= MAX_ENTRIES && depth < MAX_DEPTH,
-                    "Folder exceeds transfer limits"
-                );
-                let entry = entry?;
-                if entry.file_name().to_str().is_none() {
-                    continue;
-                }
-                let metadata = entry.metadata()?;
-                if is_regular(&metadata) {
-                    files += 1;
-                    bytes = bytes
-                        .checked_add(metadata.len())
-                        .ok_or_else(|| anyhow::anyhow!("Size overflow"))?;
-                } else if is_directory(&metadata) && !is_staging(&entry.path()) {
-                    pending.push((entry.path(), depth + 1));
-                }
-            }
-        }
-        Ok(Self::Folder { files, bytes })
+        SelectedSource::new(path.to_owned()).preview(None, canceled)
     }
 }
 

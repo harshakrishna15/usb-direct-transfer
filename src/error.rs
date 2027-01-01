@@ -10,6 +10,7 @@ pub enum SessionError {
     Declined,
     SenderPreparationFailed,
     Unreadable { path: PathBuf, cause: String },
+    SelectionChanged(PathBuf),
     Other(String),
 }
 
@@ -25,6 +26,11 @@ impl fmt::Display for SessionError {
             Self::Unreadable { path, cause } => {
                 write!(f, "Cannot read {}: {cause}", display_path(path))
             }
+            Self::SelectionChanged(path) => write!(
+                f,
+                "{} changed after selection. Remove it and add it again to send the current version.",
+                display_path(path)
+            ),
         }
     }
 }

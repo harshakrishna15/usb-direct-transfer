@@ -2,12 +2,12 @@ use super::{
     CHUNK, CopyProgress, Entry, FileStamp, Kind, PUBLISHED, Prepared, ReadWrite,
     ResumeVerification, copy_hashed, delta, display_path, is_regular, metadata_if_present,
     open_regular, payload, preparation_pulse, preparing_pulse, read_array, read_integer,
-    read_prepared, receiver::StagedFile, resume, staging_batch, sync_directory, write_integer,
+    read_prepared, receiver::StagedFile, resume, staging_batch, write_integer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ring::digest;
 use std::collections::BTreeMap;
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -334,7 +334,7 @@ fn verify_saved_file(before: &Metadata, file: &File) -> Result<()> {
 
 pub(super) fn receive(
     input: &mut payload::Receiver<impl ReadWrite>,
-    stage: &Path,
+    staging: &mut staging_batch::Batch<'_>,
     files: Vec<StagedFile<'_>>,
     total: u64,
     mut resume: Option<ResumeVerification<impl FnMut(u64, u64)>>,
@@ -349,7 +349,7 @@ pub(super) fn receive(
         let mut budget = resume::MAX_CHECKPOINTS;
         for file in &files {
             preparing_pulse(stream, &mut next_pulse, cancelled)?;
-            if let Some(plan) = saved_plan(stage, file, budget)? {
+            if let Some(plan) = saved_plan(staging.stage, file, budget)? {
                 budget -= plan.offsets().len() - 1;
                 plans.push((file.index, plan));
             }
@@ -448,18 +448,17 @@ pub(super) fn receive(
             .map(|saved| saved.prefix.bytes)
             .sum::<u64>();
     let mut copy = CopyProgress::start(complete, total, &mut progress);
-    let mut small_files = staging_batch::Batch::default();
     let received = (|| -> Result<()> {
         for file in files {
             ensure!(!cancelled.load(Ordering::Relaxed), "Download canceled");
             let saved = accepted.remove(&file.index);
             let offset = saved.as_ref().map_or(0, |saved| saved.prefix.bytes);
             let copied = copy.copying(file.index, offset, &mut progress);
-            receive_file(input, stage, file, saved, &mut small_files, copied)?;
+            receive_file(input, staging, file, saved, copied)?;
         }
         Ok(())
     })();
-    received.and(small_files.flush(stage))
+    received.and(staging.flush())
 }
 
 fn saved_plan(stage: &Path, file: &StagedFile<'_>, budget: usize) -> Result<Option<SavedPlan>> {
@@ -549,12 +548,12 @@ fn hash_saved(
 
 fn receive_file(
     input: &mut payload::Receiver<impl ReadWrite>,
-    stage: &Path,
+    staging: &mut staging_batch::Batch<'_>,
     file: StagedFile<'_>,
     saved: Option<SavedPrefix>,
-    small_files: &mut staging_batch::Batch,
     copied: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
+    let stage = staging.stage;
     let empty_hash = || digest::Context::new(&digest::SHA256);
     let verify = |stream: &mut _, hasher: digest::Context| -> Result<()> {
         ensure!(
@@ -566,33 +565,37 @@ fn receive_file(
     };
     let saved = match saved {
         Some(saved) if saved.at_target => {
-            return verify_saved_file(&saved.metadata, &open_regular(&file.path)?);
+            let verified = open_regular(&file.path)?;
+            verify_saved_file(&saved.metadata, &verified)?;
+            return staging.record(file.index, &verified, file.is_staged);
         }
         other => other,
     };
     if !file.is_staged {
         // A previously published empty file has no prefix to propose.
-        let metadata = open_regular(&file.path)?.metadata()?;
-        ensure!(metadata.len() == 0, "Previously published data changed");
-        return verify(input.wire, empty_hash());
+        let verified = open_regular(&file.path)?;
+        verify(input.wire, empty_hash())?;
+        return staging.record(file.index, &verified, false);
     }
     if file.bytes <= staging_batch::MAX_SMALL_FILE && saved.is_none() {
-        let mut part = tempfile::Builder::new()
+        let part = tempfile::Builder::new()
             .prefix(".partial-")
             .tempfile_in(stage)?;
         let mut hasher = empty_hash();
+        let mut output = staging_batch::PartWriter::new(part.as_file())?;
         input.file(
-            part.as_file_mut(),
+            &mut output,
             file.bytes,
             file.basis.as_ref().map(|b| (b, 0)),
             &mut hasher,
             copied,
         )?;
         verify(input.wire, hasher)?;
-        return small_files.add(stage, file.index, file.path, part);
+        output.check()?;
+        return staging.add(file.index, file.path, part);
     }
 
-    small_files.flush(stage)?;
+    staging.flush()?;
     let part = resume::path(stage, file.index);
     let mut output = resume::open(&part)?;
     let (offset, mut hasher) = if let Some(saved) = saved {
@@ -604,19 +607,18 @@ fn receive_file(
     output.set_len(offset)?;
     output.seek(SeekFrom::Start(offset))?;
     if offset != file.bytes {
+        let mut writer = staging_batch::PartWriter::new(&output)?;
         input.file(
-            &mut output,
+            &mut writer,
             file.bytes - offset,
             file.basis.as_ref().map(|b| (b, offset)),
             &mut hasher,
             copied,
         )?;
         verify(input.wire, hasher)?;
+        writer.check()?;
     }
-    output.sync_all()?;
-    drop(output);
-    fs::rename(part, &file.path)?;
-    sync_directory(file.path.parent().context("Missing staging parent")?)
+    staging.finish_part(file.index, &output, &file.path)
 }
 
 #[cfg(test)]

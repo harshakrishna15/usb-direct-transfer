@@ -289,6 +289,16 @@ def source_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def pairing_directory(path):
+    """Recognize the desktop app's identity folder, including in backups."""
+    if path.name.lower() != "pairing":
+        return False
+    parent = path.parent
+    if parent.name.lower() == "data":
+        parent = parent.parent
+    return parent.name.lower() == "usb-direct-transfer"
+
+
 def prepare_sources(paths, limit=LIMIT):
     """Index an ordered forest without following links or reading file bodies."""
     entries = []
@@ -298,9 +308,17 @@ def prepare_sources(paths, limit=LIMIT):
     work = [(Path(os.path.abspath(p)), 0) for p in reversed(paths)]
     while work:
         path, parent = work.pop()
+        info = path.lstat()
+        if not parent and not stat.S_ISLNK(info.st_mode):
+            # Resolve ancestor aliases once, before walking the selected tree.
+            path = path.resolve(strict=True)
+            if any(pairing_directory(p) for p in (path, *path.parents)):
+                raise ValueError("Cannot transfer private pairing data.")
+        elif parent and stat.S_ISDIR(info.st_mode) and pairing_directory(path):
+            print("Skipped private pairing data.", file=sys.stderr)
+            continue
         if len(entries) >= MAX_ITEMS:
             raise ValueError(f"Select at most {MAX_ITEMS:,} files and folders per transfer.")
-        info = path.lstat()
         if stat.S_ISDIR(info.st_mode):
             kind, size = b"D", 0
         elif stat.S_ISREG(info.st_mode):

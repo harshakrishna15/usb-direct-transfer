@@ -771,6 +771,7 @@ impl Desktop {
             .try_fold(0u64, |sum, item| {
                 let size = item
                     .preview
+                    .size
                     .get()
                     .ok_or("Calculating…")?
                     .ok_or("Size unavailable")?;
@@ -1087,6 +1088,13 @@ impl Desktop {
         };
         let waiting = !self.queue.waiting.is_empty();
         let message = match error {
+            SessionError::SelectionChanged(path) => {
+                let prefix = if waiting { "Queue paused. " } else { "" };
+                format!(
+                    "{prefix}Remove and re-add “{}” because it changed.",
+                    display_name(path)
+                )
+            }
             SessionError::Unreadable { path, .. } if waiting => {
                 format!("Queue paused. Cannot read “{}”.", display_name(path))
             }
@@ -1104,7 +1112,9 @@ impl Desktop {
             ui,
             |ui| {
                 let color = ui.visuals().error_fg_color;
-                if waiting && matches!(error, SessionError::Unreadable { .. }) {
+                if matches!(error, SessionError::SelectionChanged(_))
+                    || (waiting && matches!(error, SessionError::Unreadable { .. }))
+                {
                     // Keep the failed item and retry controls in reach even
                     // when the source is many directories deep.
                     ui.add(
@@ -1943,7 +1953,7 @@ fn selection_row(ui: &mut Ui, path: &std::path::Path, item: &super::QueuedItem) 
         format!("Remove {name}")
     };
     let parent = path.parent().map(usb_direct_transfer::display_path);
-    let preview = item.preview.get();
+    let preview = item.preview.size.get();
     item_row(
         ui,
         &name,

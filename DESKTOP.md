@@ -37,6 +37,8 @@ The expanded view also shows the source (**From**) and destination (**To**). The
 
 Canceling the picker leaves the list unchanged. Each transfer needs approval, even for remembered computers. The app encrypts transfers and verifies received files. If a transfer stops, review the list and send it again to the same save folder to reuse verified progress. The receiver can see partial copies in **Settings → Interrupted transfers**. The app never switches an active transfer to a different link.
 
+If a saved transfer record is missing or damaged, a retry starts from the beginning. The app preserves the old progress in a hidden `.damaged-…` folder inside the save folder’s `.usb-direct-transfer` directory. Discarding an unreadable record also sets that data aside. Files already delivered stay in place. A fresh copy may get a numbered name.
+
 ## Queue transfers
 
 1. Select files or folders and choose **Add to queue** (**Queue** in a narrow window). Items with the same batch number travel together. Repeat to line up more batches, even before connecting.
@@ -49,11 +51,13 @@ Canceling the picker leaves the list unchanged. Each transfer needs approval, ev
 
 If a batch fails, is declined or is canceled, the queue stops. Review the unsent items and start again when ready. Reconnecting alone never sends them. The queue lasts until you quit the app.
 
-Keep the original files in place until their transfer finishes. If you replace a file after the app scans it, the app can stop the transfer even when the new file has the same size and modification time. Review the selection and send it again to scan the current files.
+Keep the original files in place until their transfer finishes. The app checks selected items again before offering them, including files inside a previewed folder. If an item changes while queued, remove it and add it again to review the current version. Then start the queue again.
 
 ## Reconnect and forget
 
 Both apps recognize the same partner over USB 2, USB 3 or Thunderbolt. Each user account remembers one other computer. The app stores its private TLS key, certificate and the fingerprint of the other computer’s certificate in a private file under its application data directory. Keep that file private. On later connections the apps check both certificates before exchanging any file offers.
+
+The app skips its private pairing folder when you select a larger folder, including a backup with the same directory layout. It also refuses direct selections inside that pairing folder.
 
 Choose **Disconnect** to stop. To reconnect, plug the cable in again or choose **Connect** on both computers. To remove the saved pairing, disconnect and open **Settings → Remembered computer → Forget computer**. Forget on both sides to start a fresh automatic pairing.
 

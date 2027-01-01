@@ -4,9 +4,8 @@
 //! original bytes, independent of compression and resume checkpoints.
 use super::{
     CHUNK, FileStamp, Kind, Manifest, Prepared, ReadWrite, ResumeVerification, hex_digest,
-    is_regular, preparation_pulse, preparing_pulse, read_array, read_integer, read_prepared,
-    receiver::{StagedFile, State},
-    validate_local_component, write_integer,
+    is_regular, journal::State, preparation_pulse, preparing_pulse, read_array, read_integer,
+    read_prepared, receiver::StagedFile, validate_local_component, write_integer,
 };
 use anyhow::{Context, Result, ensure};
 use ring::digest;
@@ -567,6 +566,7 @@ pub(super) fn receive(
     // A folder is reused only as a whole. For a partially matching folder,
     // build a new, separate tree using the verified matching blocks.
     let mut skipped = Vec::new();
+    let mut reused_roots = HashSet::new();
     for (root, range, dirs) in groups {
         if files[range.clone()]
             .iter()
@@ -576,6 +576,22 @@ pub(super) fn receive(
             if !complete_tree(&dirs, manifest.roots[root].entries.len() - 1, || {
                 preparing_pulse(wire, &mut pulse, input.cancelled)
             })? {
+                continue;
+            }
+            // Different spellings can refer to the same file on a volume
+            // that folds case or normalizes Unicode. Each selected root must
+            // still have its own destination, even when all bytes match.
+            let root_stamp = match dirs.first() {
+                Some((_, _, stamp)) => *stamp,
+                None => {
+                    files[range.start]
+                        .basis
+                        .as_ref()
+                        .context("Missing verified duplicate")?
+                        .stamp
+                }
+            };
+            if !reused_roots.insert(root_stamp.identity) {
                 continue;
             }
             duplicates.roots.push(root);

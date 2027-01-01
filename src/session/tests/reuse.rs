@@ -67,6 +67,60 @@ fn paired_usb_peers_share_the_rate_and_reuse_files_in_both_directions() -> Resul
 }
 
 #[test]
+fn distinct_source_names_cannot_reuse_the_same_destination_twice() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (left, right) = connected(root);
+    pair(&left, &right);
+    let output = root.join("right-output");
+    for folder in [false, true] {
+        let names = if folder {
+            ["Trip", "trip"]
+        } else {
+            ["Clip.txt", "clip.txt"]
+        };
+        let mut sources = Vec::new();
+        for (parent, name) in ["one", "two", "right-output"]
+            .into_iter()
+            .zip([names[0], names[1], names[0]])
+        {
+            let item = root.join(parent).join(name);
+            let file = if folder {
+                item.join("note.txt")
+            } else {
+                item.clone()
+            };
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, b"same")?;
+            if parent != "right-output" {
+                sources.push(item);
+            }
+        }
+        left.commands.send(Command::Send(sources))?;
+        right.approve_batch();
+        receipt(&left);
+        receipt(&right);
+        let delivered: Vec<_> = fs::read_dir(&output)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|e| {
+                !e.file_name().to_string_lossy().starts_with('.') && e.path().is_dir() == folder
+            })
+            .collect();
+        assert_eq!(delivered.len(), 2);
+        for item in delivered {
+            let path = if folder {
+                item.path().join("note.txt")
+            } else {
+                item.path()
+            };
+            assert_eq!(fs::read(path)?, b"same");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn identical_files_keep_metadata_and_changed_files_get_a_copy() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

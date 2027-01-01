@@ -70,6 +70,9 @@ impl Desktop {
                 self.queue.running = true;
             }
         }
+        for (path, item) in &self.queued {
+            item.preview.source(path);
+        }
         self.queue.waiting.push_back(mem::take(&mut self.queued));
     }
 
@@ -110,7 +113,12 @@ impl Desktop {
         self.mark_duplicate_names();
         self.awaiting_approval = false;
         self.preparation = None;
-        Some(Command::Send(self.offered.keys().cloned().collect()))
+        Some(Command::Send(
+            self.offered
+                .iter()
+                .map(|(path, item)| item.preview.source(path).clone())
+                .collect(),
+        ))
     }
 
     pub(super) fn advance_queue(&mut self) {
